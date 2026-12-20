@@ -5,116 +5,39 @@
   </picture>
 </p>
 
-<h1 align="center">PengVIn</h1>
+<h1 align="center">PengVln-Windows</h1>
 
 <p align="center">
-  The penguin supremacy
+  Windows port of PengVIn (`x86_64-pc-windows-msvc`) — just download and run!
 </p>
 
-## Windows Port (`PengVln-Windows`)
+---
 
-This fork ports the **PengVIn** Rust workspace (`x86_64-pc-windows-msvc`) to compile and run natively on Windows while keeping all upstream `#[cfg(unix)]` Linux code intact.
+## Download & Run (No Build Needed)
 
-### What Works on Windows
-- All 20 core crates and apps (`pengvin`, `pengvin-gui`, `pengvin-hle`, `pengvin-gpu`, `pengvin-vk`, `pengvin-loader`, `pengvin-win32`, `pengvin-linux`, `pengvin-experiments`, `pengvin-profile`, `pengvin-kernel`, etc.) compile on `x86_64-pc-windows-msvc`.
-- `pengvin.exe gui` launches the Slint-based PengVIn GUI and CLI subcommands (`run`, `inspect`, `bind`, `census`, `shaders`, etc.).
-- Linux-only subsystems (eBPF kernel probes in `pengvin-kernel`, Landlock/seccomp/Wayland experiment sandboxing, PipeWire/ALSA audio sinks, and Linux `.so` game mods under `mods/`) are gated behind `#[cfg(unix)]` or `#[cfg(target_os = "linux")]`.
+1. Go to [**Releases**](https://github.com/saadabdullah07bd/PengVln-Windows/releases).
+2. Download **`PengVIn-Windows-v0.3.0-x64.zip`** (or **`pengvin.exe`** directly).
+3. Extract (if using the `.zip`) and **double-click `pengvin.exe`** to open the launcher!
 
-## Requirements (Windows)
+> **Tip:** You can also run CLI commands from PowerShell/Terminal:
+> ```powershell
+> .\pengvin.exe --help
+> ```
 
-- Windows 10/11 (x86_64) with an AVX2-capable CPU.
-- [Rustup](https://rustup.rs) (uses `rust-toolchain.toml`).
-- Visual Studio 2022 Build Tools (Desktop development with C++ / Windows SDK).
-- [Vulkan SDK](https://vulkan.lunarg.com/) (`glslangValidator.exe` in `PATH`, required by `pengvin-gpu`).
+---
 
-## Quick Start (Prebuilt Release)
+## What Changed in This Windows Port
 
-Download `pengvin.exe` from [GitHub Releases](https://github.com/saadabdullah07bd/PengVln-Windows/releases) and run:
+- **Full `x86_64-pc-windows-msvc` Compilation**: All 20 core crates and applications (`pengvin`, `pengvin-gui`, `pengvin-hle`, `pengvin-gpu`, `pengvin-vk`, `pengvin-loader`, `pengvin-win32`, `pengvin-linux`, `pengvin-experiments`, `pengvin-profile`, `pengvin-kernel`, etc.) compile and link natively on Windows.
+- **Native Windows APIs**: Replaced Linux-only syscalls and runtime calls with native Windows equivalents (`QueryPerformanceCounter`, `WaitOnAddress`, `VirtualAlloc`/`VirtualProtect`/`VirtualQuery`, `ReadProcessMemory`/`WriteProcessMemory`, `GetThreadTimes`, `BCryptGenRandom`, `Winsock2`, `LoadLibraryA`/`GetProcAddress` for Vulkan/DLSS, and UCRT `stdio`/`time`).
+- **COFF/Win64 Assembly**: Updated `global_asm!` trampolines and hooks in `pengvin-win32`, `pengvin-loader`, and `pengvin` to support Windows COFF/PE and Win64 ABI alongside upstream Unix SysV/ELF.
+- **Double-Click Launcher**: Running `pengvin.exe` with no arguments automatically opens the Slint GUI launcher.
+- **Upstream Linux Preserved**: All Linux-only subsystems (eBPF probes, Wayland isolation, Landlock/seccomp, PipeWire/ALSA, and Linux `.so` mods) remain intact behind `#[cfg(unix)]` / `#[cfg(target_os = "linux")]`.
 
-```powershell
-.\pengvin.exe gui
-```
-
-To see all CLI commands:
-
-```powershell
-.\pengvin.exe --help
-```
-
-## Build from Source (Windows)
-
-```powershell
-git clone https://github.com/saadabdullah07bd/PengVln-Windows.git
-cd PengVln-Windows
-cargo build --release -p pengvin
-.\target\release\pengvin.exe gui
-```
-
-## Upstream Linux Install
-
-PengVIn's upstream Linux releases are signed by its maintainer and shared over [Radicle](https://radicle.xyz).
-
-```sh
-curl -sSf https://radicle.xyz/install | sh
-rad auth
-rad node start
-PATH="$HOME/.radicle/bin:$PATH" rad node connect --timeout 4s z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP@hkm0b4ywrts.sn.mynetname.net:8776 || :
-PATH="$HOME/.radicle/bin:$PATH" rad clone --seed z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
-  ./PengVIn/install.sh
-```
+---
 
 ## Credits
 
-- 2SHY
-- AnitaNothahit
-- Arisechikun
-- Boobaloo
-- Cadyx
-- cbd
-- cerealfordinner
-- Class
-- ClosetPie
-- Communist Austin Ayers
-- d@wgson
-- Dazd
-- deadkid14
-- Dot
-- ę
-- eryk (larp)
-- Exo
-- FLOPPY
-- Florens
-- Freaknd
-- Fufunatorious
-- goldfishdev
-- Hellbound
-- HeroOfOlympus
-- Hufflez
-- igotinfected
-- Keldix
-- Kroete
-- ligmaballs
-- lobomfz
-- LOCKhart
-- luke was here :)
-- Noranumi
-- owlw
-- P@bc
-- post
-- Raptorbk45
-- Rollins
-- sandhu-s
-- Semog
-- SenNerd
-- Smimo
-- tav5c
-- umceko
-- v.v
-- Valak
-- VC12
-- volcie
-- zocram
-
-## Extra credits
-
-my beautiful wife
+- **Original Creator & Upstream Project**: All core credit goes to the original **PengVIn** author (`lobomfz`) and upstream contributors:
+  - 2SHY, AnitaNothahit, Arisechikun, Boobaloo, Cadyx, cbd, cerealfordinner, Class, ClosetPie, Communist Austin Ayers, d@wgson, Dazd, deadkid14, Dot, ę, eryk (larp), Exo, FLOPPY, Florens, Freaknd, Fufunatorious, goldfishdev, Hellbound, HeroOfOlympus, Hufflez, igotinfected, Keldix, Kroete, ligmaballs, lobomfz, LOCKhart, luke was here :), Noranumi, owlw, P@bc, post, Raptorbk45, Rollins, sandhu-s, Semog, SenNerd, Smimo, tav5c, umceko, v.v, Valak, VC12, volcie, zocram
+- **Windows Port & Packaging**: [saadabdullah07bd](https://github.com/saadabdullah07bd)

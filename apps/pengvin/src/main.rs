@@ -250,7 +250,15 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    match dispatch(Cli::parse().command) {
+    #[cfg(all(windows, feature = "launcher"))]
+    let command = if std::env::args_os().len() <= 1 {
+        Command::Gui(gui::Args::default())
+    } else {
+        Cli::parse().command
+    };
+    #[cfg(not(all(windows, feature = "launcher")))]
+    let command = Cli::parse().command;
+    match dispatch(command) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("pengvin: {error:#}");

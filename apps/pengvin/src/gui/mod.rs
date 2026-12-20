@@ -51,7 +51,7 @@ use view::{Snapshot, s, short, strings};
 
 const FLUXER_URL: &str = "https://fluxer.gg/eP3RLDyP";
 
-#[derive(clap::Args)]
+#[derive(Default, clap::Args)]
 pub struct Args {
     /// Open on this [profile.NAME] of the config file.
     #[arg(short, long, value_name = "NAME")]
