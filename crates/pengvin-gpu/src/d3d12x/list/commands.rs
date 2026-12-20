@@ -869,7 +869,7 @@ impl CommandList {
             };
             crate::um::reach("query results", results, dst.size);
             unsafe {
-                (vk.fns.cmd_copy_query_results)(
+                vk.fns.copy_query_results(
                     self.cmd,
                     pool,
                     first,
@@ -1660,7 +1660,7 @@ unsafe fn record_clock_query(
     };
     // SAFETY: caller guarantees `address` is 8-byte aligned and valid for an 8-byte transfer write.
     unsafe {
-        (vk.fns.cmd_copy_query_results)(
+        vk.fns.copy_query_results(
             cmd,
             pool,
             slot,
@@ -1721,7 +1721,7 @@ unsafe fn flush_clock_queries(
         };
         // SAFETY: caller guarantees `entry.address` is 8-byte aligned and valid for an 8-byte transfer write.
         unsafe {
-            (vk.fns.cmd_copy_query_results)(
+            vk.fns.copy_query_results(
                 cmd,
                 entry.pool,
                 entry.slot,

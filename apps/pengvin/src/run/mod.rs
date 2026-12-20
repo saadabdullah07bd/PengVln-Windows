@@ -491,7 +491,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         shots
     });
     // Only the PengVIn page and its landing shortcut can ask for a run in play.
-    let in_game_benchmark = plan.settings.title.menu;
+    let in_game_benchmark = cfg!(unix) && plan.settings.title.menu;
     let benchmark = match in_game_benchmark.then(|| session.interactive_benchmark(reporter)) {
         Some(Ok(benchmark)) => {
             benchmark.wire(&mut spec);

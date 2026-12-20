@@ -3286,9 +3286,7 @@ impl Shared {
     }
 
     fn adjust_width(&self, workers: usize) {
-        let available = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|info| status_bytes(&info, "MemAvailable:"));
+        let available = pengvin_linux::sys::memory_status().map(|(_, avail)| avail);
         let current = *self.width.lock().unwrap_or_else(|e| e.into_inner());
         let next = match available {
             Some(n) if n < 2 * WORKER_BYTES => 1,
@@ -4052,7 +4050,7 @@ fn plan_from_files(programs: &mut Programs, game: &Path, batched: HashSet<Object
     let held = programs.files.len();
     programs.files.retain(|hash, _| used.contains(hash));
     // Every launch of the step plans again: what it costs is said, to be measured.
-    let resident = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| parse_resident(&s));
+    let resident = current_resident();
     note(&format!(
         "shader files: planned in {:.1} s; {} of {held} files kept for the jobs; {}",
         planning.elapsed().as_secs_f64(),
@@ -4439,11 +4437,7 @@ fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
 }
 
 fn process_rss_bytes() -> Option<u64> {
-    {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|s| parse_vm_rss_bytes(&s))
-    }
+    pengvin_linux::sys::process_memory_bytes().map(|(now, _)| now)
 }
 
 fn workers(memory: Option<u64>) -> usize {
@@ -5184,8 +5178,13 @@ fn parse_resident(status: &str) -> Option<Resident> {
     })
 }
 
+fn current_resident() -> Option<Resident> {
+    pengvin_linux::sys::process_memory_bytes().map(|(now, peak)| Resident { now, peak })
+}
+
 fn resident_since_last() -> Option<Resident> {
-    let r = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| parse_resident(&s));
+    let r = current_resident();
+    #[cfg(unix)]
     let _ = std::fs::write("/proc/self/clear_refs", "5");
     r
 }

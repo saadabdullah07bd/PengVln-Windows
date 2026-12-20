@@ -179,6 +179,18 @@ impl Code {
     }
 }
 
+#[cfg(windows)]
+fn win_tls_slot() -> Option<(u32, usize)> {
+    static SLOT: std::sync::OnceLock<Option<(u32, usize)>> = std::sync::OnceLock::new();
+    *SLOT.get_or_init(|| {
+        unsafe extern "system" {
+            fn TlsAlloc() -> u32;
+        }
+        let idx = unsafe { TlsAlloc() };
+        (idx != u32::MAX && idx < 64).then_some((idx, 0x1480 + (idx as usize) * 8))
+    })
+}
+
 fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u8>> {
     if [site.base, site.index, site.source].contains(&RSP) {
         return None;
@@ -187,13 +199,31 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     let disp8 = |field: usize| u8::try_from(field).ok();
     let mut c = Code::default();
     c.put(&[0x50, 0x51, 0x52]);
-    c.put(&[0x65, 0x48, 0x8b, 0x14, 0x25]);
-    c.put_u32(TEB_LANE)?;
-    c.put(&[0x48, 0x85, 0xd2]);
-    c.jump(JZ, Label::Shared);
-    c.put(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
-    c.put(&[0x48, 0x3b, 0x42, disp8(LANE_OWNER)?]);
-    c.jump(JNE, Label::Shared);
+    #[cfg(unix)]
+    {
+        c.put(&[0x65, 0x48, 0x8b, 0x14, 0x25]);
+        c.put_u32(TEB_LANE)?;
+        c.put(&[0x48, 0x85, 0xd2]);
+        c.jump(JZ, Label::Shared);
+        c.put(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
+        c.put(&[0x48, 0x3b, 0x42, disp8(LANE_OWNER)?]);
+        c.jump(JNE, Label::Shared);
+    }
+    #[cfg(windows)]
+    {
+        if let Some((_, slot_off)) = win_tls_slot() {
+            c.put(&[0x65, 0x48, 0x8b, 0x14, 0x25]);
+            c.put_u32(slot_off)?;
+            c.put(&[0x48, 0x85, 0xd2]);
+            c.jump(JZ, Label::Shared);
+            // mov rax, gs:[0x30] (Windows NT TEB Self pointer)
+            c.put(&[0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00]);
+            c.put(&[0x48, 0x3b, 0x42, disp8(LANE_OWNER)?]);
+            c.jump(JNE, Label::Shared);
+        } else {
+            c.jump(JMP, Label::Shared);
+        }
+    }
     c.mark(Label::Claim);
     c.put(&[0x48, 0xff, 0x42, disp8(LANE_CLAIMED)?]);
     c.put(&[0x52]);
@@ -279,7 +309,10 @@ fn map_lane(index: usize) -> Option<usize> {
 
 fn this_thread() -> u64 {
     let at: u64;
+    #[cfg(unix)]
     unsafe { std::arch::asm!("mov {}, fs:[0]", out(reg) at, options(nostack, readonly, preserves_flags)) };
+    #[cfg(windows)]
+    unsafe { std::arch::asm!("mov {}, gs:[0x30]", out(reg) at, options(nostack, readonly, preserves_flags)) };
     at
 }
 
@@ -324,7 +357,7 @@ impl Lanes {
         self.shared_in(&mut self.free.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn take(&self, teb: usize, owner: u64) {
+    fn take_at(&self, teb: usize, teb_off: usize, owner: u64) {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         if self.shared_in(&mut free).is_none() {
             return;
@@ -344,17 +377,27 @@ impl Lanes {
             }
         };
         field(lane, LANE_OWNER).store(owner, Ordering::Release);
-        unsafe { ((teb + TEB_LANE) as *mut usize).write(lane) };
+        unsafe { ((teb + teb_off) as *mut usize).write(lane) };
     }
 
-    fn give(&self, teb: usize) {
-        let lane = unsafe { ((teb + TEB_LANE) as *mut usize).replace(0) };
+    fn give_at(&self, teb: usize, teb_off: usize) {
+        let lane = unsafe { ((teb + teb_off) as *mut usize).replace(0) };
         if lane == 0 {
             return;
         }
         field(lane, LANE_OWNER).store(0, Ordering::Release);
         let index = field(lane, LANE_INDEX).load(Ordering::Relaxed) as usize;
         self.free.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+    }
+
+    #[cfg(unix)]
+    fn take(&self, teb: usize, owner: u64) {
+        self.take_at(teb, TEB_LANE, owner);
+    }
+
+    #[cfg(unix)]
+    fn give(&self, teb: usize) {
+        self.give_at(teb, TEB_LANE);
     }
 
     fn issued(&self) -> u64 {
@@ -383,11 +426,28 @@ impl Drop for Lanes {
 }
 
 pub(crate) fn lane_taken(teb: usize) {
+    #[cfg(unix)]
     LANES.take(teb, this_thread());
+    #[cfg(windows)]
+    {
+        let _ = teb;
+        if let Some((_, off)) = win_tls_slot() {
+            let os_teb = this_thread() as usize;
+            LANES.take_at(os_teb, off, os_teb as u64);
+        }
+    }
 }
 
 pub(crate) fn lane_given(teb: usize) {
+    #[cfg(unix)]
     LANES.give(teb);
+    #[cfg(windows)]
+    {
+        let _ = teb;
+        if let Some((_, off)) = win_tls_slot() {
+            LANES.give_at(this_thread() as usize, off);
+        }
+    }
 }
 
 pub fn issued() -> u64 {

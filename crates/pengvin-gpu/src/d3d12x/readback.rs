@@ -11,10 +11,9 @@ use crate::d3d12x::backend::{
     VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
     VK_STRUCTURE_TYPE_DEPENDENCY_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, VkBackend,
-    VkBufferImageCopy, VkCommandBuffer, VkCopyDeviceMemoryInfo, VkDependencyInfo,
-    VkDeviceAddressRange, VkDeviceMemoryCopy, VkExtent3D, VkImage, VkImageSubresourceLayers,
-    VkMemoryBarrier2, VkOffset3D, VkSemaphore, TITLE_ADDRESS,
-    VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR, VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
+    VkBufferImageCopy, VkCommandBuffer, VkDependencyInfo, VkDeviceAddressRange,
+    VkDeviceMemoryCopy, VkExtent3D, VkImage, VkImageSubresourceLayers, VkMemoryBarrier2,
+    VkOffset3D, VkSemaphore, TITLE_ADDRESS, VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
 };
 use crate::resource::{ConsoleLinearLayout, ResourceDesc};
 use crate::vk::ffi::{
@@ -958,15 +957,9 @@ pub(crate) fn record_values_for_cmd(vk: &VkBackend, cmd: VkCommandBuffer, ranges
             dst_flags: 0,
         })
         .collect();
-    let info = VkCopyDeviceMemoryInfo {
-        s_type: VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
-        p_next: std::ptr::null(),
-        region_count: regions.len() as u32,
-        regions: regions.as_ptr(),
-    };
     // SAFETY: `cmd` is recording outside rendering; every source is a title range the list wrote,
     // and every destination lies inside `staging` (`value_spans` sized it).
-    unsafe { (vk.fns.cmd_copy_memory)(cmd, &info) };
+    unsafe { vk.fns.copy_memory_to_buffer(cmd, &regions, staging.buffer, staging.device_address) };
     record_barrier(
         vk,
         cmd,

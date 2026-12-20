@@ -138,6 +138,17 @@ fn hold_title_address_space_succeeds_and_is_idempotent() {
     // SAFETY: `high` is freshly committed RW memory.
     unsafe { *(high as *mut u64) = 0xCAFE_F00D_1234_5678 };
     mem::release(high).unwrap();
+
+    // Verify multi-granularity PE-style commit + reprotect (spanning >1 64 KiB blocks inside held SPACE).
+    const IMG_SPAN: usize = 512 << 10;
+    let img = mem::reserve(Place::At(0x1_4100_0000), IMG_SPAN, 65536, Owner::Image).unwrap();
+    mem::commit(img, IMG_SPAN - PAGE, Access::ReadWrite).unwrap();
+    unsafe {
+        *((img + 16) as *mut u64) = 0x1234_5678_9ABC_DEF0;
+        *((img + IMG_SPAN - 2 * PAGE + 16) as *mut u64) = 0x0FED_CBA9_8765_4321;
+    }
+    assert_eq!(mem::protect(img, IMG_SPAN - PAGE, Access::ReadExecute).unwrap(), Access::ReadWrite);
+    mem::release(img).unwrap();
 }
 
 #[test]
@@ -190,4 +201,56 @@ fn net_wait_and_display_names_work_on_windows() {
 
     let names = pengvin_linux::drm::connector_display_names();
     eprintln!("Windows display map: {names:?}");
+}
+
+#[test]
+fn windows_placeholders_and_shared_section_stores_alias_and_split_cleanly() {
+    const K64: usize = 64 << 10;
+    mem::hold(mem::SPACE).unwrap();
+
+    // 1. Store backed by a windowed anonymous section (two 64 KiB grains = 128 KiB).
+    let store = mem::ram(2 * K64, true).unwrap();
+    let cpu_win = mem::window(store).expect("window mapped");
+
+    let view_a = mem::reserve(Place::At(0x1_5000_0000), 2 * K64, K64, Owner::Title).unwrap();
+    let view_b = mem::reserve(Place::At(0x2_0000_0000), 2 * K64, K64, Owner::Title).unwrap();
+
+    mem::map(view_a, 2 * K64, store, 0, Access::ReadWrite).unwrap();
+    mem::map(view_b, K64, store, K64 as u64, Access::ReadWrite).unwrap();
+
+    // Writing via `view_a + K64` must appear identically in both `view_b` and `cpu_win + K64`.
+    unsafe {
+        *((view_a + 16) as *mut u64) = 0x1111_2222_3333_4444;
+        *((view_a + K64 + 32) as *mut u64) = 0xAABB_CCDD_EEFF_0011;
+        assert_eq!(*((cpu_win + 16) as *const u64), 0x1111_2222_3333_4444);
+        assert_eq!(*((view_b + 32) as *const u64), 0xAABB_CCDD_EEFF_0011);
+    }
+
+    // Partial overhang unmap: unmap ONLY first 64 KiB of the 128 KiB view `view_a`, then verify
+    // `view_a + K64` was preserved and remapped intact!
+    mem::unmap(view_a, K64).unwrap();
+    unsafe {
+        assert_eq!(*((view_a + K64 + 32) as *const u64), 0xAABB_CCDD_EEFF_0011);
+        *((view_a + K64 + 40) as *mut u64) = 0x9988_7766_5544_3322;
+        assert_eq!(*((view_b + 40) as *const u64), 0x9988_7766_5544_3322);
+    }
+
+    // Commit anonymous 4 KiB page inside unmapped `view_a` hole, then decommit and remap a section view there!
+    mem::commit(view_a, PAGE, Access::ReadWrite).unwrap();
+    unsafe { *(view_a as *mut u64) = 0xDEAD_C0DE_0000_0001 };
+    mem::decommit(view_a, PAGE).unwrap();
+    mem::map(view_a, K64, store, 0, Access::ReadWrite).unwrap();
+    unsafe {
+        assert_eq!(*((view_a + 16) as *const u64), 0x1111_2222_3333_4444);
+    }
+
+    // Reprotect mapped view Read -> ReadWrite across split views.
+    assert_eq!(mem::protect(view_a, 2 * K64, Access::Read).unwrap(), Access::ReadWrite);
+    assert_eq!(mem::protect(view_a, 2 * K64, Access::ReadWrite).unwrap(), Access::Read);
+
+    mem::unmap(view_a, 2 * K64).unwrap();
+    mem::unmap(view_b, K64).unwrap();
+    mem::release(view_a).unwrap();
+    mem::release(view_b).unwrap();
+    mem::close(store).unwrap();
 }

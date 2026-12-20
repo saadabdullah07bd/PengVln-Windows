@@ -5,6 +5,8 @@ pub use owner::{Slice, claims, owner};
 
 #[cfg(windows)]
 mod win_stubs;
+#[cfg(windows)]
+pub(crate) mod win32_window;
 
 pub mod apc;
 pub mod avrt;

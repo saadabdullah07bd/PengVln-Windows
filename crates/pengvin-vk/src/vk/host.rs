@@ -3,7 +3,8 @@ use pengvin_shader::HostGfx;
 use super::context::{UmFeatures, VkContext};
 use super::image::FormatSupport;
 use super::ffi::{
-    VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+    VK_DRIVER_ID_AMD_PROPRIETARY, VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, VK_DRIVER_ID_MESA_RADV,
+    VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
     VK_MEMORY_PROPERTY_PROTECTED_BIT, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
@@ -630,10 +631,11 @@ impl CompilePolicy {
     }
 
     pub const fn for_driver(driver_id: u32) -> Self {
-        if driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY {
-            Self::bounded()
-        } else {
-            Self::free()
+        match driver_id {
+            VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            | VK_DRIVER_ID_AMD_PROPRIETARY
+            | VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS => Self::bounded(),
+            _ => Self::free(),
         }
     }
 
@@ -1834,9 +1836,12 @@ mod tests {
 
     #[test]
     fn nvidia_heavy_compile_policy_calibrates_bytes_per_word_without_affecting_other_drivers() {
-        // Arrange / Act / Assert: calibrated 1,664 B/word applies only to NVIDIA's bounded policy.
+        // Arrange / Act / Assert: calibrated 1,664 B/word applies to proprietary desktop drivers
+        // (NVIDIA, AMD Windows, Intel Windows) that peak multi-GiB on large compute stages.
         let cases = [
             ("nvidia", VK_DRIVER_ID_NVIDIA_PROPRIETARY, 1664, true),
+            ("amd_proprietary", VK_DRIVER_ID_AMD_PROPRIETARY, 1664, true),
+            ("intel_proprietary_win", VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, 1664, true),
             ("radv", VK_DRIVER_ID_MESA_RADV, 0, false),
             ("other", 0, 0, false),
         ];

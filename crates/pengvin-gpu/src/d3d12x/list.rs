@@ -692,7 +692,7 @@ fn bind_index(cmd: VkCommandBuffer, ib: BoundIndexBuffer) {
         flags: backend::TITLE_ADDRESS,
         index_type: index_type(ib.format),
     };
-    unsafe { (vk.fns.cmd_bind_index_buffer3)(cmd, &info) };
+    unsafe { vk.fns.bind_index_buffer(cmd, &info) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3222,7 +3222,7 @@ impl CommandList {
             regions: &region,
         };
         let mark = marks::begin_internal(self.cmd, InternalSite::CopyMemory);
-        unsafe { (vk.fns.cmd_copy_memory)(self.cmd, &info) };
+        unsafe { vk.fns.copy_memory(self.cmd, &info) };
         marks::end(self.cmd, mark);
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
         self.gpu_wrote(dst, bytes);
@@ -3244,7 +3244,7 @@ impl CommandList {
         if pattern.iter().all(|&w| w == pattern[0]) {
             let range = VkDeviceAddressRange { address: to_gpu_va(dst), size: bytes };
             let mark = marks::begin_internal(self.cmd, InternalSite::FillMemory);
-            unsafe { (vk.fns.cmd_fill_memory)(self.cmd, &range, 0, pattern[0]) };
+            unsafe { vk.fns.fill_memory(self.cmd, &range, 0, pattern[0]) };
             marks::end(self.cmd, mark);
         } else {
             let first = bytes.min(65536 / unit * unit);
@@ -3252,7 +3252,7 @@ impl CommandList {
             let range = VkDeviceAddressRange { address: to_gpu_va(dst), size: first };
             let mark = marks::begin_internal(self.cmd, InternalSite::UpdateMemory);
             unsafe {
-                (vk.fns.cmd_update_memory)(self.cmd, &range, 0, first, words.as_ptr().cast());
+                vk.fns.update_memory(self.cmd, &range, 0, first, words.as_ptr().cast());
             }
             marks::end(self.cmd, mark);
             let mut filled = first;
@@ -3274,7 +3274,7 @@ impl CommandList {
                     regions: &region,
                 };
                 let mark = marks::begin_internal(self.cmd, InternalSite::FillCopyMemory);
-                unsafe { (vk.fns.cmd_copy_memory)(self.cmd, &info) };
+                unsafe { vk.fns.copy_memory(self.cmd, &info) };
                 marks::end(self.cmd, mark);
                 filled += n;
             }
@@ -3310,7 +3310,7 @@ impl CommandList {
                 flags: backend::TITLE_ADDRESS,
                 marker: v,
             };
-            unsafe { (vk.fns.cmd_write_marker)(self.cmd, &info) };
+            unsafe { vk.fns.write_marker(self.cmd, &info) };
         }
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
         self.readback.value_written(dst, 4 * values.len() as u64);
@@ -3500,7 +3500,7 @@ impl CommandList {
                 regions: regions.as_ptr(),
             };
             let mark = marks::begin_internal(self.cmd, InternalSite::CopyMemoryToImage);
-            unsafe { (vk.fns.cmd_copy_memory_to_image)(self.cmd, &info) };
+            unsafe { vk.fns.copy_memory_to_image(self.cmd, &info) };
             marks::end(self.cmd, mark);
             layer.count();
         }
@@ -3529,11 +3529,11 @@ impl CommandList {
         unsafe {
             if to_image {
                 let mark = marks::begin_internal(self.cmd, InternalSite::CopyMemoryToImage);
-                (vk.fns.cmd_copy_memory_to_image)(self.cmd, &info);
+                vk.fns.copy_memory_to_image(self.cmd, &info);
                 marks::end(self.cmd, mark);
             } else {
                 let mark = marks::begin_internal(self.cmd, InternalSite::CopyImageToMemory);
-                (vk.fns.cmd_copy_image_to_memory)(self.cmd, &info);
+                vk.fns.copy_image_to_memory(self.cmd, &info);
                 marks::end(self.cmd, mark);
             }
         }

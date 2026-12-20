@@ -5,7 +5,7 @@ use std::ops::Range;
 #[cfg(unix)]
 use std::os::fd::{IntoRawFd, RawFd};
 #[cfg(windows)]
-type RawFd = i32;
+type RawFd = isize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::dirty::{self, Faults, Method};
@@ -159,8 +159,16 @@ impl Stored {
     }
 
     #[cfg(windows)]
-    fn reach(&self, _piece: &Piece, _access: Access) -> Result<(), Refused> {
-        Err(Refused::Kernel(libc::ENOSYS))
+    fn reach(&self, piece: &Piece, access: Access) -> Result<(), Refused> {
+        let prot = super::super::win_protect_from_bits(access.bits());
+        super::super::win_mem::map_section_piece(
+            self.pages.fd as *mut std::ffi::c_void,
+            piece.at,
+            piece.page + piece.within as u64,
+            piece.len,
+            prot,
+        )
+        .map_err(Refused::Kernel)
     }
 
     fn count(&mut self, offset: u64, at: usize, len: usize, shown: bool) {
@@ -237,7 +245,7 @@ impl Table {
             unsafe { libc::close(fd) };
             #[cfg(windows)]
             // SAFETY: `ours` says the table owns the Win32 HANDLE encoded in `fd`.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(fd as u32 as usize as *mut _) };
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(fd as *mut _) };
         }
         stored
     }
@@ -290,7 +298,7 @@ impl Table {
             unsafe { libc::close(stored.pages.fd) };
             #[cfg(windows)]
             // SAFETY: `ours` says the table owns the Win32 HANDLE encoded in `fd`.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(stored.pages.fd as u32 as usize as *mut _) };
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(stored.pages.fd as *mut _) };
         }
         self.stores[store.0 as usize] = None;
         Ok(())
@@ -463,6 +471,9 @@ impl Table {
         let pieces = stored.pieces(at, len, offset)?;
         let mut done = 0;
         let mut refused = None;
+        #[cfg(windows)]
+        let overhangs = super::super::win_mem::split_overhanging_mapped_views(range.start, range.end)
+            .map_err(Refused::Kernel)?;
         super::bits::gone(range.clone());
         if access == Access::None {
             let mapped = before
@@ -475,6 +486,8 @@ impl Table {
                 Ok(())
             });
             if let Err(refused) = held {
+                #[cfg(windows)]
+                self.remap_overhangs(&range, &overhangs);
                 self.rebit(range);
                 return Err(refused);
             }
@@ -514,6 +527,8 @@ impl Table {
             };
             self.record(&shown, run)?;
         }
+        #[cfg(windows)]
+        self.remap_overhangs(&(at..at + done), &overhangs);
         if done != len {
             self.rebit(at + done..at + len);
         }
@@ -530,6 +545,9 @@ impl Table {
             Source::Store { .. } => row.access != Access::None,
             Source::Anonymous => true,
         });
+        #[cfg(windows)]
+        let overhangs = super::super::win_mem::split_overhanging_mapped_views(range.start, range.end)
+            .map_err(Refused::Kernel)?;
         super::bits::gone(range.clone());
         let held = dirty::replace(range.start, range.end, Self::faulted(&before), || {
             if mapped && hold_at(range.start, range.len(), MAP_FIXED) != range.start {
@@ -538,12 +556,40 @@ impl Table {
             Ok(())
         });
         if let Err(refused) = held {
+            #[cfg(windows)]
+            self.remap_overhangs(&range, &overhangs);
             self.rebit(range);
             return Err(refused);
         }
         Self::gone(&before);
         self.uncount(&before);
-        self.record(&range, RESERVED)
+        self.record(&range, RESERVED)?;
+        #[cfg(windows)]
+        self.remap_overhangs(&range, &overhangs);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn remap_overhangs(&self, cut: &Range<usize>, overhangs: &[(usize, usize)]) {
+        for &(v_base, v_end) in overhangs {
+            for sub in [v_base..cut.start, cut.end..v_end] {
+                if sub.start >= sub.end {
+                    continue;
+                }
+                for row in self.over(sub) {
+                    if row.state == State::Committed
+                        && row.access != Access::None
+                        && let Source::Store { store, offset } = row.source
+                        && let Ok(stored) = self.stored(store)
+                        && let Ok(pieces) = stored.pieces(row.range.start, row.range.len(), offset)
+                    {
+                        for piece in &pieces {
+                            let _ = stored.reach(piece, row.access);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn reprotect(
@@ -624,12 +670,8 @@ pub fn ram(bytes: usize, window: bool) -> Result<Store, Refused> {
             name: *const u16,
         ) -> *mut std::ffi::c_void;
     }
-    if bytes == 0 || !bytes.is_multiple_of(PAGE) || window {
-        return Err(if window {
-            Refused::Kernel(libc::ENOSYS)
-        } else {
-            Refused::Asked
-        });
+    if bytes == 0 || !bytes.is_multiple_of(PAGE) {
+        return Err(Refused::Asked);
     }
     let size = bytes as u64;
     // SAFETY: creating an anonymous pagefile-backed section object.
@@ -648,13 +690,13 @@ pub fn ram(bytes: usize, window: bool) -> Result<Store, Refused> {
     }
     store(Pages {
         kind: Kind::Ram,
-        fd: handle as usize as RawFd,
+        fd: handle as isize,
         ours: true,
         bytes,
         grain: bytes.next_power_of_two().max(PAGE),
         offsets: vec![Some(0)],
         whole: false,
-        window: false,
+        window,
     })
 }
 

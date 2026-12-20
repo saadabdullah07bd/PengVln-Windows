@@ -40,6 +40,7 @@ struct Module {
     callbacks: Vec<usize>,
     entry: usize,
     has_tls: bool,
+    exec_ranges: Vec<(usize, usize)>,
     quiet: AtomicBool,
     attached: AtomicBool,
 }
@@ -77,6 +78,169 @@ thread_local! {
 }
 
 const TLS_SLOTS: usize = 512;
+const TITLE_TLS_OFFSET: usize = 0;
+
+#[cfg(windows)]
+pub(crate) fn win_title_tls_slot_offset() -> usize {
+    static OFFSET: OnceLock<usize> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        unsafe extern "system" {
+            fn TlsAlloc() -> u32;
+        }
+        let slot = unsafe { TlsAlloc() };
+        assert!(
+            slot != u32::MAX && slot < 64,
+            "TlsAlloc failed or exceeded direct TEB TlsSlots[64]: {slot}"
+        );
+        0x1480 + (slot as usize) * 8
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn win_title_tls_array() -> usize {
+    let teb: usize;
+    // SAFETY: reads `TEB.Self` from this thread's Windows NT TEB.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
+    }
+    if teb == 0 {
+        return 0;
+    }
+    let off = win_title_tls_slot_offset();
+    // SAFETY: `off` is inside `TEB.TlsSlots[0..64]`.
+    unsafe { ((teb + off) as *const usize).read() }
+}
+
+#[cfg(windows)]
+unsafe fn install_win_tls_array(dst: *mut usize) -> usize {
+    let teb: usize;
+    // SAFETY: reads `TEB.Self` from this thread's Windows NT TEB.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
+    }
+    let off = win_title_tls_slot_offset();
+    let slot_ptr = (teb + off) as *mut usize;
+    let prev = unsafe { slot_ptr.read() };
+    // SAFETY: stores our title TLS array pointer in a dedicated Win32 `TlsAlloc()` slot
+    // inside `TEB.TlsSlots[0..64]`, leaving OS `gs:[0x58]` (`ThreadLocalStoragePointer`)
+    // completely untouched so `ntdll!LdrpHandleTlsData` / `LdrpFreeTls` never fault or clobber it.
+    unsafe { slot_ptr.write(dst as usize) };
+    prev
+}
+
+fn exec_ranges_of(base: usize, info: &ImageInfo) -> Vec<(usize, usize)> {
+    const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    info.sections
+        .iter()
+        .filter(|s| (s.characteristics & SCN_MEM_EXECUTE) != 0 && s.virtual_size > 0)
+        .map(|s| (base + s.rva as usize, s.virtual_size as usize))
+        .collect()
+}
+
+#[cfg(windows)]
+unsafe fn redirect_ranges_win_tls(ranges: &[(usize, usize)]) -> Result<usize> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let off = u32::try_from(win_title_tls_slot_offset())
+        .map_err(|_| anyhow::anyhow!("Win32 TLS slot offset overflow"))?
+        .to_le_bytes();
+    let mut patched = 0usize;
+    for &(start, len) in ranges {
+        if len < 9 {
+            continue;
+        }
+        let end = start + len;
+        let mut regions: Vec<(usize, usize, u32)> = Vec::new();
+        let mut cur = start;
+        while cur < end {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQuery(cur as *const c_void, &raw mut mbi, size_of_val(&mbi)) } == 0
+                || mbi.State != MEM_COMMIT
+            {
+                break;
+            }
+            let r_end = (mbi.BaseAddress as usize + mbi.RegionSize).min(end);
+            let r_len = r_end.saturating_sub(cur);
+            if r_len == 0 {
+                break;
+            }
+            let mut old_prot = 0u32;
+            if unsafe {
+                VirtualProtect(cur as *const c_void, r_len, PAGE_EXECUTE_READWRITE, &raw mut old_prot)
+            } == 0
+            {
+                for &(rs, rl, rp) in &regions {
+                    let mut unused = 0u32;
+                    let _ = unsafe { VirtualProtect(rs as *const c_void, rl, rp, &raw mut unused) };
+                }
+                anyhow::bail!(
+                    "VirtualProtect(RWX) failed for {cur:#x}..{r_end:#x}: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            regions.push((cur, r_len, old_prot));
+            cur = r_end;
+        }
+        if cur < end {
+            for &(rs, rl, rp) in &regions {
+                let mut unused = 0u32;
+                let _ = unsafe { VirtualProtect(rs as *const c_void, rl, rp, &raw mut unused) };
+            }
+            anyhow::bail!("uncommitted gap in executable section {start:#x}..{end:#x} at {cur:#x}");
+        }
+        // SAFETY: `start..start+len` is fully committed and writable across all regions above.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
+        let mut i = 0usize;
+        while i + 9 <= bytes.len() {
+            if bytes[i] == 0x65
+                && matches!(bytes[i + 1], 0x48 | 0x4C)
+                && bytes[i + 2] == 0x8B
+                && (bytes[i + 3] & 0xC7) == 0x04
+                && bytes[i + 4] == 0x25
+                && bytes[i + 5..i + 9] == [0x58, 0x00, 0x00, 0x00]
+            {
+                bytes[i + 5..i + 9].copy_from_slice(&off);
+                patched += 1;
+                i += 9;
+            } else {
+                i += 1;
+            }
+        }
+        for &(rs, rl, rp) in &regions {
+            let mut unused = 0u32;
+            let _ = unsafe { VirtualProtect(rs as *const c_void, rl, rp, &raw mut unused) };
+        }
+        let _ = unsafe { FlushInstructionCache(GetCurrentProcess(), start as *const c_void, len) };
+    }
+    Ok(patched)
+}
+
+/// # Safety
+/// Must be called after all static pattern hooks on already-mapped title images are installed
+/// and before any title thread runs. Rewrites `mov reg, gs:[0x58]` in loaded PE executable
+/// sections to read pengvin's dedicated `TlsAlloc()` slot instead.
+pub unsafe fn redirect_win_tls_all() -> Result<()> {
+    #[cfg(windows)]
+    {
+        let Some(p) = PROCESS.get() else {
+            return Ok(());
+        };
+        let mut total = 0usize;
+        for m in p.modules() {
+            total += unsafe { redirect_ranges_win_tls(&m.exec_ranges)? };
+        }
+        tracing::info!(
+            patched = total,
+            teb_offset = format_args!("{:#x}", win_title_tls_slot_offset()),
+            "win32 tls: redirected PE static TLS slot"
+        );
+    }
+    Ok(())
+}
 
 fn tls_block(t: &TlsTemplate) -> Result<(*mut u8, usize)> {
     let len = (t.len + t.zero_fill).max(1).next_multiple_of(4096);
@@ -258,7 +422,7 @@ pub unsafe fn set_up_process(images: &[(usize, &ImageInfo)]) -> Result<()> {
     let mut templates = Vec::new();
     for (i, &(base, info)) in images.iter().enumerate() {
         // SAFETY: the caller's contract.
-        let (tls, callbacks) = unsafe { read_tls(base, info, templates.len() as u32) };
+        let (tls, callbacks) = unsafe { read_tls(base, info, (TITLE_TLS_OFFSET + templates.len()) as u32) };
         if let Some(t) = tls {
             templates.push(t);
         }
@@ -271,6 +435,7 @@ pub unsafe fn set_up_process(images: &[(usize, &ImageInfo)]) -> Result<()> {
             callbacks,
             entry,
             has_tls: info.tls.is_some(),
+            exec_ranges: exec_ranges_of(base, info),
             quiet: AtomicBool::new(false),
             attached: AtomicBool::new(false),
         }));
@@ -308,20 +473,29 @@ pub unsafe fn add_image(base: usize, info: &ImageInfo) -> Result<()> {
             anyhow::bail!("no TLS index left: {TLS_SLOTS} images have static TLS");
         }
         // SAFETY: the caller's contract.
-        let (template, callbacks) = unsafe { read_tls(base, info, index as u32) };
+        let (template, callbacks) = unsafe { read_tls(base, info, (TITLE_TLS_OFFSET + index) as u32) };
         if let Some(t) = template {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             for thread in live.iter_mut() {
                 let (block, len) = tls_block(&t)?;
-                // SAFETY: the thread's array holds `TLS_SLOTS` slots; it reads slot `index` only
-                // in code of this image, which has not run.
-                unsafe { (thread.tls_array as *mut usize).add(index).write(block as usize) };
+                // SAFETY: the thread's array holds `TITLE_TLS_OFFSET + TLS_SLOTS` slots; it reads
+                // slot `TITLE_TLS_OFFSET + index` only in code of this image, which has not run.
+                unsafe {
+                    (thread.tls_array as *mut usize)
+                        .add(TITLE_TLS_OFFSET + index)
+                        .write(block as usize)
+                };
                 thread.later.push((block as usize, len));
             }
             tls.push(t);
         }
         callbacks
     };
+    let exec_ranges = exec_ranges_of(base, info);
+    #[cfg(windows)]
+    unsafe {
+        let _ = redirect_ranges_win_tls(&exec_ranges)?;
+    }
     p.modules.write().unwrap_or_else(|e| e.into_inner()).push(Arc::new(Module {
         base,
         callbacks,
@@ -330,6 +504,7 @@ pub unsafe fn add_image(base: usize, info: &ImageInfo) -> Result<()> {
             rva => base + rva as usize,
         },
         has_tls: info.tls.is_some(),
+        exec_ranges,
         quiet: AtomicBool::new(false),
         attached: AtomicBool::new(false),
     }));
@@ -499,6 +674,8 @@ pub struct TebPeb {
     teb_base: *mut u8,
     tls_blocks: Vec<(*mut u8, usize)>,
     tls_array: *mut u8,
+    #[cfg(windows)]
+    saved_host_tls: usize,
 }
 
 impl TebPeb {
@@ -511,14 +688,18 @@ impl TebPeb {
             anyhow::bail!("no native process: set_up_process first");
         };
         let teb_base = map(TEB_SIZE, "TEB")?;
-        let tls_array = map(TLS_SLOTS * 8, "TLS array")?;
+        let tls_array = map((TITLE_TLS_OFFSET + TLS_SLOTS) * 8, "TLS array")?;
         let mut tls_blocks = Vec::new();
         // Held until the thread is live, so a later image's index reaches it either way.
         let tls = process.tls.read().unwrap_or_else(|e| e.into_inner());
         for (index, t) in tls.iter().enumerate() {
             let (block, len) = tls_block(t)?;
-            // SAFETY: the array holds `TLS_SLOTS` slots.
-            unsafe { (tls_array as *mut usize).add(index).write(block as usize) };
+            // SAFETY: the array holds `TITLE_TLS_OFFSET + TLS_SLOTS` slots.
+            unsafe {
+                (tls_array as *mut usize)
+                    .add(TITLE_TLS_OFFSET + index)
+                    .write(block as usize)
+            };
             tls_blocks.push((block, len));
         }
         let teb = teb_base as *mut Teb;
@@ -541,6 +722,8 @@ impl TebPeb {
                 anyhow::bail!("arch_prctl(ARCH_SET_GS) failed: {}", std::io::Error::last_os_error());
             }
         }
+        #[cfg(windows)]
+        let saved_host_tls = unsafe { install_win_tls_array(tls_array.cast::<usize>()) };
         TEB.with(|t| t.set(teb_base as usize));
         crate::table_copies::lane_taken(teb_base as usize);
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
@@ -553,6 +736,8 @@ impl TebPeb {
             teb_base,
             tls_blocks,
             tls_array,
+            #[cfg(windows)]
+            saved_host_tls,
         })
     }
 
@@ -579,8 +764,18 @@ impl Drop for TebPeb {
         unsafe {
             syscall(SYS_arch_prctl, ARCH_SET_GS as c_long, 0);
         }
+        #[cfg(windows)]
+        // SAFETY: restores this thread's previous Win32 TLS slot value before freeing `tls_array`.
+        unsafe {
+            let teb: usize;
+            std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
+            if teb != 0 {
+                let off = win_title_tls_slot_offset();
+                ((teb + off) as *mut usize).write(self.saved_host_tls);
+            }
+        }
         unmap(self.teb_base, TEB_SIZE);
-        unmap(self.tls_array, TLS_SLOTS * 8);
+        unmap(self.tls_array, (TITLE_TLS_OFFSET + TLS_SLOTS) * 8);
         for &(block, len) in &self.tls_blocks {
             unmap(block, len);
         }

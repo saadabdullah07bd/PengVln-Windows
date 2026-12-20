@@ -82,8 +82,8 @@ pub use native_loader::{
 };
 pub use teb_peb::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, TebPeb, forget_image,
-    module_attached, notify_thread, quiet_thread_calls, run_module_tls_callbacks, set_up_process,
-    tls_summary,
+    module_attached, notify_thread, quiet_thread_calls, redirect_win_tls_all,
+    run_module_tls_callbacks, set_up_process, tls_summary,
 };
 pub use seh::fault::install_signal_handlers;
 

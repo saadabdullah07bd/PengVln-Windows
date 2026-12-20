@@ -1038,10 +1038,14 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     if matches!(mode, Mode::Execute { play: true }) || pengvin_gpu::light::allocations_enabled() {
         crate::light::install(settings.run.performance_history);
     }
+    // SAFETY: all static hooks & mods are installed and no title thread has started yet.
+    unsafe { pengvin_loader::redirect_win_tls_all()? };
     let main = std::thread::Builder::new()
         .name("title main".into())
         .stack_size(stack)
         .spawn(move || -> Result<Result<u32, u32>> {
+            #[cfg(windows)]
+            install_windows_crash_logger();
             let _registered = pengvin_linux::thread::register_current(
                 pengvin_linux::thread::Class::Title { priority: 0 },
                 "title main",
@@ -1049,8 +1053,10 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
             let (low, high) = stack_bounds();
             let teb = pengvin_loader::TebPeb::enter(low, high)?;
+            tracing::info!(teb = ?teb.teb_base(), peb = ?teb.peb_base(), "title main: TEB/PEB active");
             let ran = pengvin_win32::thread::run_catching_exit(|| -> Result<u32> {
                 for (name, dll_base, entry_rva) in &dlls {
+                    tracing::info!(name, base = format_args!("{dll_base:#x}"), entry_rva = format_args!("{entry_rva:#x}"), "attaching dll");
                     pengvin_loader::run_module_tls_callbacks(*dll_base, pengvin_loader::DLL_PROCESS_ATTACH);
                     if *entry_rva == 0 {
                         pengvin_loader::module_attached(*dll_base);
@@ -1065,6 +1071,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                     }
                     pengvin_loader::module_attached(*dll_base);
                     println!("attached       {name}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 if let Some(rr_dir) = rr_dir {
                     if let Err(why) = pengvin_hle::modules::fidelityfx::rr::attach(&rr_dir) {
@@ -1124,6 +1131,144 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
 struct Mapped {
     base: usize,
     size: usize,
+}
+
+#[cfg(windows)]
+fn install_windows_crash_logger() {
+    use std::ffi::c_void;
+    use std::sync::Once;
+
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        record: *const ExceptionRecord,
+        address: *const c_void,
+        num_params: u32,
+        info: [usize; 15],
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *const ExceptionRecord,
+        context: *const u8,
+    }
+
+    unsafe extern "system" {
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
+        ) -> *mut c_void;
+        fn GetModuleHandleW(name: *const u16) -> usize;
+        fn RtlCaptureStackBackTrace(
+            frames_to_skip: u32,
+            frames_to_capture: u32,
+            back_trace: *mut *mut c_void,
+            back_trace_hash: *mut u32,
+        ) -> u16;
+    }
+
+    unsafe extern "system" fn handler(info: *mut ExceptionPointers) -> i32 {
+        if info.is_null() {
+            return 0;
+        }
+        let rec = unsafe { &*(*info).record };
+        let code = rec.code;
+        if matches!(code, 0x406D_1388 | 0x4001_0006) {
+            return 0;
+        }
+        let ctx = unsafe { (*info).context };
+        let (rip, rsp, rcx, rdx, eflags, ctx_flags) = if !ctx.is_null() {
+            unsafe {
+                (
+                    *(ctx.add(0xF8) as *const u64),
+                    *(ctx.add(0x98) as *const u64),
+                    *(ctx.add(0x80) as *const u64),
+                    *(ctx.add(0x88) as *const u64),
+                    *(ctx.add(0x44) as *const u32),
+                    *(ctx.add(0x30) as *const u32),
+                )
+            }
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        };
+        let mod_base = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let rva = (rip as usize).saturating_sub(mod_base);
+        let p0 = if rec.num_params > 0 { rec.info[0] } else { 0 };
+        let p1 = if rec.num_params > 1 { rec.info[1] } else { 0 };
+        let mut bt = [std::ptr::null_mut::<c_void>(); 10];
+        let frames = unsafe { RtlCaptureStackBackTrace(0, 10, bt.as_mut_ptr(), std::ptr::null_mut()) };
+        let bt_hex: Vec<String> = bt[..frames as usize]
+            .iter()
+            .map(|&f| {
+                let a = f as usize;
+                let off = a.saturating_sub(mod_base);
+                format!("{a:#x}(+{off:#x})")
+            })
+            .collect();
+        let mut stack_hits = Vec::new();
+        if rsp >= 0x10000 {
+            let sp = rsp as *const usize;
+            for i in 0..256 {
+                let val = unsafe { sp.add(i).read_unaligned() };
+                if (mod_base..mod_base + 0x1000_0000).contains(&val) {
+                    stack_hits.push(format!("sp+{:#x}=host+{:#x}", i * 8, val - mod_base));
+                } else if (0x1_4000_0000..0x1_8500_0000).contains(&val)
+                    || (0x40_0000..0x300_0000).contains(&val)
+                {
+                    stack_hits.push(format!("sp+{:#x}={val:#x}", i * 8));
+                }
+            }
+        }
+        #[repr(C)]
+        struct Mbi {
+            base: usize,
+            alloc_base: usize,
+            alloc_prot: u32,
+            partition: u16,
+            _pad: u16,
+            size: usize,
+            state: u32,
+            prot: u32,
+            kind: u32,
+        }
+        unsafe extern "system" {
+            fn VirtualQuery(addr: *const c_void, buf: *mut Mbi, len: usize) -> usize;
+        }
+        let vq = |a: usize| -> String {
+            let mut m: Mbi = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQuery(a as *const c_void, &raw mut m, size_of::<Mbi>()) } == 0 {
+                return "vq=0".into();
+            }
+            format!(
+                "base={:#x} alloc={:#x} sz={:#x} st={:#x} prot={:#x} type={:#x}",
+                m.base, m.alloc_base, m.size, m.state, m.prot, m.kind
+            )
+        };
+        let vq_p1 = vq(p1);
+        let vq_rcx = vq(rcx as usize);
+        tracing::error!(
+            code = format_args!("{code:#010x}"),
+            mod_base = format_args!("{mod_base:#x}"),
+            rva = format_args!("{rva:#x}"),
+            p0 = format_args!("{p0:#x}"),
+            p1 = format_args!("{p1:#x}"),
+            vq_p1,
+            vq_rcx,
+            rip = format_args!("{rip:#x}"),
+            rsp = format_args!("{rsp:#x}"),
+            bt = bt_hex.join(", "),
+            stack = stack_hits.join(", "),
+            "windows vectored exception"
+        );
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        // Append after `pengvin_linux`'s `veh_dispatch` so handled dirty-page / guarded faults are not logged as crashes.
+        AddVectoredExceptionHandler(0, handler);
+    });
 }
 
 impl pengvin_game::hooks::Image for Mapped {

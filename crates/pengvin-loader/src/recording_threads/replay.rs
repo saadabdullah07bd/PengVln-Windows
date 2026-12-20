@@ -7,6 +7,8 @@ use crate::x86_decode::{Flow, decode_insn};
 pub const MAX_ADDED: usize = 16;
 
 static TLS_SLOT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static WIN_TLS_TEB_OFF: AtomicUsize = AtomicUsize::new(0);
 static FLAG_AT: AtomicUsize = AtomicUsize::new(0);
 static INDEX_AT: AtomicUsize = AtomicUsize::new(0);
 static ADDED: [AtomicU8; MAX_ADDED] = [const { AtomicU8::new(0) }; MAX_ADDED];
@@ -28,10 +30,16 @@ struct Entry {
 }
 
 fn block() -> usize {
-    let array: usize;
-    unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    #[cfg(unix)]
+    let array = {
+        let array: usize;
+        unsafe {
+            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+        };
+        array
     };
+    #[cfg(windows)]
+    let array = crate::teb_peb::win_title_tls_array();
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }
 
@@ -114,6 +122,7 @@ macro_rules! run_original {
     };
 }
 
+#[cfg(unix)]
 std::arch::global_asm!(
     concat!(
         "
@@ -187,6 +196,83 @@ std::arch::global_asm!(
     end = sym end,
 );
 
+#[cfg(windows)]
+std::arch::global_asm!(
+    concat!(
+        "
+        .globl victory_replay_thunk
+    victory_replay_thunk:
+        mov rax, gs:[0x30]
+        add rax, [rip + {win_teb_off}]
+        mov rax, [rax]
+        add rax, [rip + {tls_slot}]
+        mov rax, [rax]
+        add rax, [rip + {flag_at}]
+        cmp byte ptr [rax], 0
+        je 2f
+        jmp qword ptr [r11]
+    2:
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push rsi
+        push rdi
+        push r12
+        sub rsp, 0x100
+        mov [rsp + 0x80], rcx
+        mov [rsp + 0x88], rdx
+        mov [rsp + 0x90], r8
+        mov [rsp + 0x98], r9
+        mov [rsp + 0xA0], r10
+        movaps [rsp + 0xB0], xmm0
+        movaps [rsp + 0xC0], xmm1
+        movaps [rsp + 0xD0], xmm2
+        movaps [rsp + 0xE0], xmm3
+        mov rbx, r11
+        mov rcx, rbx
+        call {begin}
+        mov r12d, eax
+    3:
+        test r12d, r12d
+        jz 4f
+        mov rcx, rbx
+        mov edx, r12d
+        call {pass}
+        ",
+        run_original!(),
+        "
+        dec r12d
+        jmp 3b
+    4:
+        mov rcx, rbx
+        call {restore}
+        ",
+        run_original!(),
+        "
+        mov [rsp + 0xA8], rax
+        movaps [rsp + 0xF0], xmm0
+        mov rcx, rbx
+        call {end}
+        mov rax, [rsp + 0xA8]
+        movaps xmm0, [rsp + 0xF0]
+        add rsp, 0x100
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        pop rbp
+        ret
+        "
+    ),
+    win_teb_off = sym WIN_TLS_TEB_OFF,
+    tls_slot = sym TLS_SLOT,
+    flag_at = sym FLAG_AT,
+    begin = sym begin,
+    pass = sym pass,
+    restore = sym restore,
+    end = sym end,
+);
+
 unsafe extern "C" {
     fn victory_replay_thunk();
 }
@@ -249,6 +335,8 @@ pub unsafe fn detour_found(
 }
 
 pub fn replay_bytes(tls_index: u32, flag_at: usize, index_at: usize) {
+    #[cfg(windows)]
+    WIN_TLS_TEB_OFF.store(crate::teb_peb::win_title_tls_slot_offset(), Ordering::Relaxed);
     TLS_SLOT.store(tls_index as usize * 8, Ordering::Relaxed);
     FLAG_AT.store(flag_at, Ordering::Relaxed);
     INDEX_AT.store(index_at, Ordering::Relaxed);

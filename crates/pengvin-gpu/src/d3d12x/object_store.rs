@@ -826,6 +826,19 @@ fn check_entry(raw: &[u8]) -> Result<blake3::Hash, &'static str> {
 }
 
 fn hold_directory(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(path)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.join(".lease"))?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+    #[cfg(unix)]
     loop {
         std::fs::create_dir_all(path)?;
         let file = match File::open(path) {
@@ -840,9 +853,22 @@ fn hold_directory(path: &Path) -> std::io::Result<File> {
 }
 
 fn idle_directory(dir: &Path) -> Option<File> {
-    let file = File::open(dir).ok()?;
-    file.try_lock().ok()?;
-    (file.metadata().ok()?.nlink() != 0).then_some(file)
+    #[cfg(windows)]
+    {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join(".lease"))
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    }
+    #[cfg(unix)]
+    {
+        let file = File::open(dir).ok()?;
+        file.try_lock().ok()?;
+        (file.metadata().ok()?.nlink() != 0).then_some(file)
+    }
 }
 
 pub(crate) fn resolve_object_store_dir() -> PathBuf {
@@ -867,9 +893,8 @@ pub(crate) fn new_sampler_generation() -> bool {
         return true;
     }
     let begin = || -> std::io::Result<()> {
-        use std::io::Read;
         let mut generation = [0u8; 32];
-        File::open("/dev/urandom")?.read_exact(&mut generation)?;
+        pengvin_linux::sys::fill_random(&mut generation)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
         tmp.write_all(&generation)?;
         tmp.as_file().sync_data()?;
@@ -928,7 +953,10 @@ mod read_ahead {
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n == "pengvin")).unwrap_or(false)
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_stem().map(|n| n == "pengvin" || n == "PengVIn-Windows"))
+                .unwrap_or(false)
         })
     }
 

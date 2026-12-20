@@ -519,6 +519,154 @@ pub fn abort_now() -> ! {
     std::process::abort()
 }
 
+/// Returns `(total_ram_bytes, available_ram_bytes)`.
+pub fn memory_status() -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut total = None;
+        let mut avail = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total = rest.split_whitespace().next()?.parse::<u64>().ok().map(|k| k << 10);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail = rest.split_whitespace().next()?.parse::<u64>().ok().map(|k| k << 10);
+            }
+        }
+        Some((total?, avail.unwrap_or(total?)))
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_ext_virtual: u64,
+        }
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
+        status.dw_length = size_of::<MemoryStatusEx>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0 {
+            Some((status.ull_total_phys, status.ull_avail_phys))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `(resident_bytes, peak_resident_bytes)` for the current process.
+pub fn process_memory_bytes() -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        let mut rss = None;
+        let mut hwm = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss = rest.split_whitespace().next()?.parse::<u64>().ok().map(|k| k << 10);
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                hwm = rest.split_whitespace().next()?.parse::<u64>().ok().map(|k| k << 10);
+            }
+        }
+        let rss = rss?;
+        Some((rss, hwm.unwrap_or(rss)))
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        unsafe extern "system" {
+            fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+        }
+        type FnK32GetProcessMemoryInfo = unsafe extern "system" fn(
+            process: *mut c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+        static FN: std::sync::OnceLock<Option<FnK32GetProcessMemoryInfo>> = std::sync::OnceLock::new();
+        let get_pmi = (*FN.get_or_init(|| unsafe {
+            let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            if k32.is_null() {
+                return None;
+            }
+            let p = GetProcAddress(k32, c"K32GetProcessMemoryInfo".as_ptr().cast());
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, FnK32GetProcessMemoryInfo>(p))
+            }
+        }))?;
+        let mut pmc: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+        pmc.cb = size_of::<ProcessMemoryCounters>() as u32;
+        if unsafe { get_pmi(GetCurrentProcess() as *mut _, &raw mut pmc, pmc.cb) } != 0 {
+            Some((pmc.working_set_size as u64, pmc.peak_working_set_size as u64))
+        } else {
+            None
+        }
+    }
+}
+
+/// Fills `out` with cryptographic random bytes from the host OS.
+pub fn fill_random(out: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")?.read_exact(out)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        unsafe extern "system" {
+            fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+        }
+        type FnRtlGenRandom = unsafe extern "system" fn(buffer: *mut c_void, length: u32) -> u8;
+        static FN: std::sync::OnceLock<Option<FnRtlGenRandom>> = std::sync::OnceLock::new();
+        let rtl_gen_random = FN
+            .get_or_init(|| unsafe {
+                let advapi = LoadLibraryA(c"advapi32.dll".as_ptr().cast());
+                if advapi.is_null() {
+                    return None;
+                }
+                let p = GetProcAddress(advapi, c"SystemFunction036".as_ptr().cast());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, FnRtlGenRandom>(p))
+                }
+            })
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOSYS))?;
+        for chunk in out.chunks_mut(u32::MAX as usize) {
+            if unsafe { rtl_gen_random(chunk.as_mut_ptr().cast(), chunk.len() as u32) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 fn interface_request(name: &str) -> io::Result<libc::ifreq> {
     if name.len() >= libc::IFNAMSIZ || name.bytes().any(|b| b == 0) {

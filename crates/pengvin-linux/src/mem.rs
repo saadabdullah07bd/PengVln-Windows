@@ -10,6 +10,11 @@ mod mapping;
 mod own;
 mod read;
 mod table;
+#[cfg(windows)]
+mod win_mem;
+
+#[cfg(windows)]
+pub use win_mem::WinSection;
 
 pub use host::{HostRun, host_run, next_host_segment, protect_host};
 pub use mapping::Mapping;
@@ -157,22 +162,7 @@ pub(crate) fn set_protection(range: &Range<usize>, prot: i32) -> io::Result<()> 
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Memory::VirtualProtect;
-        let mut old = 0u32;
-        // SAFETY: `range` is page-aligned and mapped.
-        if unsafe {
-            VirtualProtect(
-                range.start as *const _,
-                range.len(),
-                win_protect_from_bits(prot),
-                &mut old,
-            )
-        } != 0
-        {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        win_mem::protect_range(range.start, range.len(), win_protect_from_bits(prot))
     }
 }
 

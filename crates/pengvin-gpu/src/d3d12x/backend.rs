@@ -940,6 +940,17 @@ pub(crate) struct VkClearRect {
     pub layer_count: u32,
 }
 
+type PfnCmdBindIndexBuffer = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64, u32);
+type PfnCmdDrawIndirect = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64, u32, u32);
+type PfnCmdDrawIndirectCount =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64, VkBuffer, u64, u32, u32);
+type PfnCmdDispatchIndirect = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64);
+type PfnCmdUpdateBuffer = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, u64, u64, *const c_void);
+type PfnCmdCopyQueryPoolResults =
+    unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32, VkBuffer, u64, u64, u32);
+type PfnCmdWriteBufferMarkerAMD =
+    unsafe extern "system" fn(VkCommandBuffer, u32, VkBuffer, u64, u32);
+
 type PfnCmdBindIndexBuffer3 = unsafe extern "system" fn(VkCommandBuffer, *const VkBindIndexBuffer3Info);
 type PfnCmdDrawIndirect2 = unsafe extern "system" fn(VkCommandBuffer, *const VkDrawIndirect2Info);
 type PfnCmdDrawIndirectCount2 =
@@ -1280,26 +1291,37 @@ pub(crate) struct VkFns {
     pub shader_objects: ShaderObjectFns,
     pub cmd_copy_buffer: PfnCmdCopyBuffer,
     pub cmd_fill_buffer: PfnCmdFillBuffer,
+    pub cmd_update_buffer: PfnCmdUpdateBuffer,
     pub cmd_copy_buffer_to_image: PfnCmdCopyBufferToImage,
     pub cmd_copy_image_to_buffer: PfnCmdCopyImageToBuffer,
     pub cmd_copy_image: PfnCmdCopyImage,
     pub cmd_resolve_image: PfnCmdResolveImage,
     pub cmd_clear_color_image: PfnCmdClearColorImage,
     pub cmd_clear_attachments: PfnCmdClearAttachments,
-    pub cmd_bind_index_buffer3: PfnCmdBindIndexBuffer3,
-    pub cmd_draw_indirect2: PfnCmdDrawIndirect2,
-    pub cmd_draw_indexed_indirect2: PfnCmdDrawIndirect2,
-    pub cmd_draw_indirect_count2: PfnCmdDrawIndirectCount2,
-    pub cmd_draw_indexed_indirect_count2: PfnCmdDrawIndirectCount2,
-    pub cmd_dispatch_indirect2: PfnCmdDispatchIndirect2,
+    pub cmd_bind_index_buffer: PfnCmdBindIndexBuffer,
+    pub cmd_draw_indirect: PfnCmdDrawIndirect,
+    pub cmd_draw_indexed_indirect: PfnCmdDrawIndirect,
+    pub cmd_draw_indirect_count: Option<PfnCmdDrawIndirectCount>,
+    pub cmd_draw_indexed_indirect_count: Option<PfnCmdDrawIndirectCount>,
+    pub cmd_dispatch_indirect: PfnCmdDispatchIndirect,
+    pub cmd_draw_mesh_tasks_indirect_ext: Option<PfnCmdDrawIndirect>,
+    pub cmd_draw_mesh_tasks_indirect_count_ext: Option<PfnCmdDrawIndirectCount>,
+    pub cmd_copy_query_pool_results: PfnCmdCopyQueryPoolResults,
+    pub cmd_write_buffer_marker_amd: Option<PfnCmdWriteBufferMarkerAMD>,
+    pub cmd_bind_index_buffer3: Option<PfnCmdBindIndexBuffer3>,
+    pub cmd_draw_indirect2: Option<PfnCmdDrawIndirect2>,
+    pub cmd_draw_indexed_indirect2: Option<PfnCmdDrawIndirect2>,
+    pub cmd_draw_indirect_count2: Option<PfnCmdDrawIndirectCount2>,
+    pub cmd_draw_indexed_indirect_count2: Option<PfnCmdDrawIndirectCount2>,
+    pub cmd_dispatch_indirect2: Option<PfnCmdDispatchIndirect2>,
     pub cmd_draw_mesh_tasks_indirect2: Option<PfnCmdDrawIndirect2>,
     pub cmd_draw_mesh_tasks_indirect_count2: Option<PfnCmdDrawIndirectCount2>,
-    pub cmd_copy_memory: PfnCmdCopyMemory,
-    pub cmd_copy_memory_to_image: PfnCmdCopyMemoryImage,
-    pub cmd_copy_image_to_memory: PfnCmdCopyMemoryImage,
-    pub cmd_update_memory: PfnCmdUpdateMemory,
-    pub cmd_fill_memory: PfnCmdFillMemory,
-    pub cmd_write_marker: PfnCmdWriteMarkerToMemory,
+    pub cmd_copy_memory: Option<PfnCmdCopyMemory>,
+    pub cmd_copy_memory_to_image: Option<PfnCmdCopyMemoryImage>,
+    pub cmd_copy_image_to_memory: Option<PfnCmdCopyMemoryImage>,
+    pub cmd_update_memory: Option<PfnCmdUpdateMemory>,
+    pub cmd_fill_memory: Option<PfnCmdFillMemory>,
+    pub cmd_write_marker: Option<PfnCmdWriteMarkerToMemory>,
     create_query_pool: PfnCreateQueryPool,
     destroy_query_pool: PfnDestroyQueryPool,
     reset_query_pool: PfnResetQueryPool,
@@ -1308,9 +1330,321 @@ pub(crate) struct VkFns {
     get_query_pool_results: Option<PfnGetQueryPoolResults>,
     pub cmd_begin_query: PfnCmdBeginQuery,
     pub cmd_end_query: PfnCmdEndQuery,
-    pub cmd_copy_query_results: PfnCmdCopyQueryPoolResultsToMemory,
+    pub cmd_copy_query_results: Option<PfnCmdCopyQueryPoolResultsToMemory>,
     pub cmd_begin_conditional_rendering: Option<PfnCmdBeginConditionalRendering2>,
     pub cmd_end_conditional_rendering: Option<PfnCmdEndConditionalRendering>,
+}
+
+impl VkFns {
+    #[inline]
+    fn marker_stage32(stage2: VkPipelineStageFlags2) -> u32 {
+        if stage2 == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT {
+            0x0000_0001 // VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+        } else {
+            0x0000_2000 // VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+        }
+    }
+
+    pub unsafe fn bind_index_buffer(&self, cmd: VkCommandBuffer, info: &VkBindIndexBuffer3Info) {
+        if let Some(f) = self.cmd_bind_index_buffer3 {
+            unsafe { f(cmd, info) };
+            return;
+        }
+        if let Some((buf, offset)) = crate::um::arena_buffer_at(info.range.address) {
+            unsafe { (self.cmd_bind_index_buffer)(cmd, buf, offset, info.index_type) };
+        }
+    }
+
+    pub unsafe fn copy_memory(&self, cmd: VkCommandBuffer, info: &VkCopyDeviceMemoryInfo) {
+        if let Some(f) = self.cmd_copy_memory {
+            unsafe { f(cmd, info) };
+            return;
+        }
+        if info.region_count == 0 || info.regions.is_null() {
+            return;
+        }
+        let regions = unsafe { std::slice::from_raw_parts(info.regions, info.region_count as usize) };
+        for r in regions {
+            if let (Some((src_buf, src_off)), Some((dst_buf, dst_off))) = (
+                crate::um::arena_buffer_at(r.src.address),
+                crate::um::arena_buffer_at(r.dst.address),
+            ) {
+                let copy = VkBufferCopy {
+                    src_offset: src_off,
+                    dst_offset: dst_off,
+                    size: r.src.size.min(r.dst.size),
+                };
+                unsafe { (self.cmd_copy_buffer)(cmd, src_buf, dst_buf, 1, &copy) };
+            }
+        }
+    }
+
+    pub unsafe fn copy_memory_to_buffer(
+        &self,
+        cmd: VkCommandBuffer,
+        regions: &[VkDeviceMemoryCopy],
+        dst_buf: VkBuffer,
+        dst_base_addr: u64,
+    ) {
+        if let Some(f) = self.cmd_copy_memory {
+            let info = VkCopyDeviceMemoryInfo {
+                s_type: VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
+                p_next: std::ptr::null(),
+                region_count: regions.len() as u32,
+                regions: regions.as_ptr(),
+            };
+            unsafe { f(cmd, &info) };
+            return;
+        }
+        let mut copies = Vec::with_capacity(regions.len());
+        let mut src_buf_seen: Option<VkBuffer> = None;
+        for r in regions {
+            let Some((src_buf, src_off)) = crate::um::arena_buffer_at(r.src.address) else {
+                continue;
+            };
+            let dst_off = r.dst.address.saturating_sub(dst_base_addr);
+            if let Some(prev) = src_buf_seen
+                && prev != src_buf
+            {
+                unsafe { (self.cmd_copy_buffer)(cmd, prev, dst_buf, copies.len() as u32, copies.as_ptr()) };
+                copies.clear();
+            }
+            src_buf_seen = Some(src_buf);
+            copies.push(VkBufferCopy {
+                src_offset: src_off,
+                dst_offset: dst_off,
+                size: r.src.size.min(r.dst.size),
+            });
+        }
+        if let Some(src_buf) = src_buf_seen
+            && !copies.is_empty()
+        {
+            unsafe { (self.cmd_copy_buffer)(cmd, src_buf, dst_buf, copies.len() as u32, copies.as_ptr()) };
+        }
+    }
+
+    pub unsafe fn fill_memory(
+        &self,
+        cmd: VkCommandBuffer,
+        range: &VkDeviceAddressRange,
+        flags: u32,
+        data: u32,
+    ) {
+        if let Some(f) = self.cmd_fill_memory {
+            unsafe { f(cmd, range, flags, data) };
+            return;
+        }
+        if let Some((buf, offset)) = crate::um::arena_buffer_at(range.address) {
+            unsafe { (self.cmd_fill_buffer)(cmd, buf, offset, range.size, data) };
+        }
+    }
+
+    pub unsafe fn update_memory(
+        &self,
+        cmd: VkCommandBuffer,
+        range: &VkDeviceAddressRange,
+        flags: u32,
+        size: u64,
+        data: *const c_void,
+    ) {
+        if let Some(f) = self.cmd_update_memory {
+            unsafe { f(cmd, range, flags, size, data) };
+            return;
+        }
+        if let Some((buf, offset)) = crate::um::arena_buffer_at(range.address) {
+            unsafe { (self.cmd_update_buffer)(cmd, buf, offset, size, data) };
+        }
+    }
+
+    pub unsafe fn copy_memory_to_image(&self, cmd: VkCommandBuffer, info: &VkCopyDeviceMemoryImageInfo) {
+        if let Some(f) = self.cmd_copy_memory_to_image {
+            unsafe { f(cmd, info) };
+            return;
+        }
+        if info.region_count == 0 || info.regions.is_null() {
+            return;
+        }
+        let regions = unsafe { std::slice::from_raw_parts(info.regions, info.region_count as usize) };
+        for r in regions {
+            if let Some((buf, offset)) = crate::um::arena_buffer_at(r.range.address) {
+                let copy = VkBufferImageCopy {
+                    buffer_offset: offset,
+                    buffer_row_length: r.row_length,
+                    buffer_image_height: r.image_height,
+                    image_subresource: r.subresource,
+                    image_offset: r.offset,
+                    image_extent: r.extent,
+                };
+                unsafe { (self.cmd_copy_buffer_to_image)(cmd, buf, info.image, r.layout, 1, &copy) };
+            }
+        }
+    }
+
+    pub unsafe fn copy_image_to_memory(&self, cmd: VkCommandBuffer, info: &VkCopyDeviceMemoryImageInfo) {
+        if let Some(f) = self.cmd_copy_image_to_memory {
+            unsafe { f(cmd, info) };
+            return;
+        }
+        if info.region_count == 0 || info.regions.is_null() {
+            return;
+        }
+        let regions = unsafe { std::slice::from_raw_parts(info.regions, info.region_count as usize) };
+        for r in regions {
+            if let Some((buf, offset)) = crate::um::arena_buffer_at(r.range.address) {
+                let copy = VkBufferImageCopy {
+                    buffer_offset: offset,
+                    buffer_row_length: r.row_length,
+                    buffer_image_height: r.image_height,
+                    image_subresource: r.subresource,
+                    image_offset: r.offset,
+                    image_extent: r.extent,
+                };
+                unsafe { (self.cmd_copy_image_to_buffer)(cmd, info.image, r.layout, buf, 1, &copy) };
+            }
+        }
+    }
+
+    pub unsafe fn write_marker(&self, cmd: VkCommandBuffer, info: &VkMemoryMarkerInfo) {
+        if let Some(f) = self.cmd_write_marker {
+            unsafe { f(cmd, info) };
+            return;
+        }
+        if let Some((buf, offset)) = crate::um::arena_buffer_at(info.dst.address) {
+            if let Some(f) = self.cmd_write_buffer_marker_amd {
+                unsafe { f(cmd, Self::marker_stage32(info.stage), buf, offset, info.marker) };
+            } else {
+                unsafe { (self.cmd_fill_buffer)(cmd, buf, offset, 4, info.marker) };
+            }
+        }
+    }
+
+    pub unsafe fn write_marker_to_buffer(
+        &self,
+        cmd: VkCommandBuffer,
+        info: &VkMemoryMarkerInfo,
+        buf: VkBuffer,
+        offset: u64,
+    ) {
+        if let Some(f) = self.cmd_write_marker {
+            unsafe { f(cmd, info) };
+            return;
+        }
+        if let Some(f) = self.cmd_write_buffer_marker_amd {
+            unsafe { f(cmd, Self::marker_stage32(info.stage), buf, offset, info.marker) };
+        }
+    }
+
+    pub unsafe fn copy_query_results(
+        &self,
+        cmd: VkCommandBuffer,
+        pool: VkQueryPool,
+        first: u32,
+        count: u32,
+        dst: &VkStridedDeviceAddressRange,
+        address_flags: u32,
+        query_flags: u32,
+    ) {
+        if let Some(f) = self.cmd_copy_query_results {
+            unsafe { f(cmd, pool, first, count, dst, address_flags, query_flags) };
+            return;
+        }
+        if let Some((buf, offset)) = crate::um::arena_buffer_at(dst.address) {
+            unsafe {
+                (self.cmd_copy_query_pool_results)(
+                    cmd,
+                    pool,
+                    first,
+                    count,
+                    buf,
+                    offset,
+                    dst.stride,
+                    query_flags,
+                );
+            }
+        }
+    }
+
+    pub unsafe fn draw_indirect(
+        &self,
+        cmd: VkCommandBuffer,
+        kind: u32,
+        info: &VkDrawIndirect2Info,
+    ) -> bool {
+        let native = match kind {
+            crate::d3d12x::indirect::ARG_DRAW => self.cmd_draw_indirect2,
+            crate::d3d12x::indirect::ARG_DRAW_INDEXED => self.cmd_draw_indexed_indirect2,
+            _ => self.cmd_draw_mesh_tasks_indirect2,
+        };
+        if let Some(f) = native {
+            unsafe { f(cmd, info) };
+            return true;
+        }
+        let Some((buf, offset)) = crate::um::arena_buffer_at(info.range.address) else {
+            return false;
+        };
+        let stride = info.range.stride as u32;
+        match kind {
+            crate::d3d12x::indirect::ARG_DRAW => {
+                unsafe { (self.cmd_draw_indirect)(cmd, buf, offset, info.draw_count, stride) };
+                true
+            }
+            crate::d3d12x::indirect::ARG_DRAW_INDEXED => {
+                unsafe { (self.cmd_draw_indexed_indirect)(cmd, buf, offset, info.draw_count, stride) };
+                true
+            }
+            _ => {
+                let Some(f) = self.cmd_draw_mesh_tasks_indirect_ext else {
+                    return false;
+                };
+                unsafe { f(cmd, buf, offset, info.draw_count, stride) };
+                true
+            }
+        }
+    }
+
+    pub unsafe fn draw_indirect_count(
+        &self,
+        cmd: VkCommandBuffer,
+        kind: u32,
+        info: &VkDrawIndirectCount2Info,
+    ) -> bool {
+        let native = match kind {
+            crate::d3d12x::indirect::ARG_DRAW => self.cmd_draw_indirect_count2,
+            crate::d3d12x::indirect::ARG_DRAW_INDEXED => self.cmd_draw_indexed_indirect_count2,
+            _ => self.cmd_draw_mesh_tasks_indirect_count2,
+        };
+        if let Some(f) = native {
+            unsafe { f(cmd, info) };
+            return true;
+        }
+        let (Some((buf, offset)), Some((count_buf, count_off))) = (
+            crate::um::arena_buffer_at(info.range.address),
+            crate::um::arena_buffer_at(info.count_range.address),
+        ) else {
+            return false;
+        };
+        let stride = info.range.stride as u32;
+        let fallback = match kind {
+            crate::d3d12x::indirect::ARG_DRAW => self.cmd_draw_indirect_count,
+            crate::d3d12x::indirect::ARG_DRAW_INDEXED => self.cmd_draw_indexed_indirect_count,
+            _ => self.cmd_draw_mesh_tasks_indirect_count_ext,
+        };
+        let Some(f) = fallback else {
+            return false;
+        };
+        unsafe { f(cmd, buf, offset, count_buf, count_off, info.max_draw_count, stride) };
+        true
+    }
+
+    pub unsafe fn dispatch_indirect(&self, cmd: VkCommandBuffer, info: &VkDispatchIndirect2Info) {
+        if let Some(f) = self.cmd_dispatch_indirect2 {
+            unsafe { f(cmd, info) };
+            return;
+        }
+        if let Some((buf, offset)) = crate::um::arena_buffer_at(info.range.address) {
+            unsafe { (self.cmd_dispatch_indirect)(cmd, buf, offset) };
+        }
+    }
 }
 
 type JobTimes = (std::time::Duration, std::time::Duration);
@@ -1550,9 +1884,6 @@ fn load_backend_fns(
     shader_module_identifier: bool,
     conservative_rasterization: bool,
 ) -> Result<VkFns, crate::vk::host::Refusal> {
-    const DEVICE_ADDRESS_COMMANDS: &str = "VK_KHR_device_address_commands";
-    const DEVICE_ADDRESS_INDIRECT_COUNT: &str =
-        "VK_KHR_device_address_commands with (Vulkan 1.2 or VK_KHR_draw_indirect_count)";
     const SHADER_OBJECT: &str = "VK_EXT_shader_object";
     const DEPTH_CLIP_ENABLE: &str = "VK_EXT_depth_clip_enable with VK_EXT_shader_object";
     macro_rules! load {
@@ -1650,26 +1981,37 @@ fn load_backend_fns(
         },
         cmd_copy_buffer: load!(required c"vkCmdCopyBuffer" => "Vulkan 1.0"),
         cmd_fill_buffer: load!(required c"vkCmdFillBuffer" => "Vulkan 1.0"),
+        cmd_update_buffer: load!(required c"vkCmdUpdateBuffer" => "Vulkan 1.0"),
         cmd_copy_buffer_to_image: load!(required c"vkCmdCopyBufferToImage" => "Vulkan 1.0"),
         cmd_copy_image_to_buffer: load!(required c"vkCmdCopyImageToBuffer" => "Vulkan 1.0"),
         cmd_copy_image: load!(required c"vkCmdCopyImage" => "Vulkan 1.0"),
         cmd_resolve_image: load!(required c"vkCmdResolveImage" => "Vulkan 1.0"),
         cmd_clear_color_image: load!(required c"vkCmdClearColorImage" => "Vulkan 1.0"),
         cmd_clear_attachments: load!(required c"vkCmdClearAttachments" => "Vulkan 1.0"),
-        cmd_bind_index_buffer3: load!(required c"vkCmdBindIndexBuffer3KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indirect2: load!(required c"vkCmdDrawIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indexed_indirect2: load!(required c"vkCmdDrawIndexedIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_draw_indirect_count2: load!(required c"vkCmdDrawIndirectCount2KHR" => DEVICE_ADDRESS_INDIRECT_COUNT),
-        cmd_draw_indexed_indirect_count2: load!(required c"vkCmdDrawIndexedIndirectCount2KHR" => DEVICE_ADDRESS_INDIRECT_COUNT),
-        cmd_dispatch_indirect2: load!(required c"vkCmdDispatchIndirect2KHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_bind_index_buffer: load!(required c"vkCmdBindIndexBuffer" => "Vulkan 1.0"),
+        cmd_draw_indirect: load!(required c"vkCmdDrawIndirect" => "Vulkan 1.0"),
+        cmd_draw_indexed_indirect: load!(required c"vkCmdDrawIndexedIndirect" => "Vulkan 1.0"),
+        cmd_draw_indirect_count: load!(c"vkCmdDrawIndirectCount", c"vkCmdDrawIndirectCountKHR"),
+        cmd_draw_indexed_indirect_count: load!(c"vkCmdDrawIndexedIndirectCount", c"vkCmdDrawIndexedIndirectCountKHR"),
+        cmd_dispatch_indirect: load!(required c"vkCmdDispatchIndirect" => "Vulkan 1.0"),
+        cmd_draw_mesh_tasks_indirect_ext: load!(c"vkCmdDrawMeshTasksIndirectEXT"),
+        cmd_draw_mesh_tasks_indirect_count_ext: load!(c"vkCmdDrawMeshTasksIndirectCountEXT"),
+        cmd_copy_query_pool_results: load!(required c"vkCmdCopyQueryPoolResults" => "Vulkan 1.0"),
+        cmd_write_buffer_marker_amd: load!(c"vkCmdWriteBufferMarkerAMD"),
+        cmd_bind_index_buffer3: load!(c"vkCmdBindIndexBuffer3KHR"),
+        cmd_draw_indirect2: load!(c"vkCmdDrawIndirect2KHR"),
+        cmd_draw_indexed_indirect2: load!(c"vkCmdDrawIndexedIndirect2KHR"),
+        cmd_draw_indirect_count2: load!(c"vkCmdDrawIndirectCount2KHR"),
+        cmd_draw_indexed_indirect_count2: load!(c"vkCmdDrawIndexedIndirectCount2KHR"),
+        cmd_dispatch_indirect2: load!(c"vkCmdDispatchIndirect2KHR"),
         cmd_draw_mesh_tasks_indirect2: load!(c"vkCmdDrawMeshTasksIndirect2EXT"),
         cmd_draw_mesh_tasks_indirect_count2: load!(c"vkCmdDrawMeshTasksIndirectCount2EXT"),
-        cmd_copy_memory: load!(required c"vkCmdCopyMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_copy_memory_to_image: load!(required c"vkCmdCopyMemoryToImageKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_copy_image_to_memory: load!(required c"vkCmdCopyImageToMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_update_memory: load!(required c"vkCmdUpdateMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_fill_memory: load!(required c"vkCmdFillMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
-        cmd_write_marker: load!(required c"vkCmdWriteMarkerToMemoryAMD" => "VK_KHR_device_address_commands with VK_AMD_buffer_marker"),
+        cmd_copy_memory: load!(c"vkCmdCopyMemoryKHR"),
+        cmd_copy_memory_to_image: load!(c"vkCmdCopyMemoryToImageKHR"),
+        cmd_copy_image_to_memory: load!(c"vkCmdCopyImageToMemoryKHR"),
+        cmd_update_memory: load!(c"vkCmdUpdateMemoryKHR"),
+        cmd_fill_memory: load!(c"vkCmdFillMemoryKHR"),
+        cmd_write_marker: load!(c"vkCmdWriteMarkerToMemoryAMD"),
         create_query_pool: load!(required c"vkCreateQueryPool" => "Vulkan 1.0"),
         destroy_query_pool: load!(required c"vkDestroyQueryPool" => "Vulkan 1.0"),
         reset_query_pool: load!(required c"vkResetQueryPool" => "Vulkan 1.2"),
@@ -1678,7 +2020,7 @@ fn load_backend_fns(
         get_query_pool_results: load!(c"vkGetQueryPoolResults"),
         cmd_begin_query: load!(required c"vkCmdBeginQuery" => "Vulkan 1.0"),
         cmd_end_query: load!(required c"vkCmdEndQuery" => "Vulkan 1.0"),
-        cmd_copy_query_results: load!(required c"vkCmdCopyQueryPoolResultsToMemoryKHR" => DEVICE_ADDRESS_COMMANDS),
+        cmd_copy_query_results: load!(c"vkCmdCopyQueryPoolResultsToMemoryKHR"),
         cmd_begin_conditional_rendering: load!(c"vkCmdBeginConditionalRendering2EXT"),
         cmd_end_conditional_rendering: load!(c"vkCmdEndConditionalRenderingEXT"),
     })
@@ -3180,6 +3522,7 @@ impl VkBackend {
             let (key, kind) = match native {
                 pengvin_win32::window::NativeWindow::Wayland { surface, .. } => (surface as usize, "Wayland"),
                 pengvin_win32::window::NativeWindow::X11 { window, .. } => (window as usize, "X11"),
+                pengvin_win32::window::NativeWindow::Win32 { hwnd, .. } => (hwnd, "Win32"),
             };
             if REFUSED.load(Ordering::Relaxed) == key {
                 return None;

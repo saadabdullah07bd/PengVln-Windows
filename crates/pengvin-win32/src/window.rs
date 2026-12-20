@@ -47,12 +47,18 @@ pub enum NativeWindow {
         connection: *mut c_void,
         window: u32,
     },
+    Win32 {
+        hinstance: *mut c_void,
+        hwnd: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
 enum WindowHandle {
     Wayland(usize),
     X11(u32),
+    #[cfg(windows)]
+    Win32(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -121,12 +127,16 @@ fn x11_button(button: u8, pressed: bool) {
 enum DisplayServer {
     Wayland(wayland::Display),
     X11(x11::Display),
+    #[cfg(windows)]
+    Win32(crate::win32_window::Display),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Server {
     Wayland,
     X11,
+    #[cfg(windows)]
+    Win32,
 }
 
 /// The display server to open first, from `display.window_system` and the environment (`var` reads a variable,
@@ -134,47 +144,62 @@ enum Server {
 /// gamescope offers HDR10 to X11 windows only, so a Wayland window there is held to SDR. A `WAYLAND_SOCKET` a parent
 /// handed over stays Wayland.
 fn server(system: WindowSystem, var: impl Fn(&str) -> Option<OsString>) -> Server {
-    let set = |name: &str| var(name).is_some_and(|v| !v.is_empty());
-    match system {
-        WindowSystem::X11 => Server::X11,
-        WindowSystem::Wayland => Server::Wayland,
-        WindowSystem::Auto if set("WAYLAND_SOCKET") => Server::Wayland,
-        WindowSystem::Auto if !set("WAYLAND_DISPLAY") => Server::X11,
-        WindowSystem::Auto if set("GAMESCOPE_WAYLAND_DISPLAY") && set("DISPLAY") => Server::X11,
-        WindowSystem::Auto => Server::Wayland,
+    #[cfg(windows)]
+    {
+        let _ = (system, var);
+        return Server::Win32;
+    }
+    #[cfg(not(windows))]
+    {
+        let set = |name: &str| var(name).is_some_and(|v| !v.is_empty());
+        match system {
+            WindowSystem::X11 => Server::X11,
+            WindowSystem::Wayland => Server::Wayland,
+            WindowSystem::Auto if set("WAYLAND_SOCKET") => Server::Wayland,
+            WindowSystem::Auto if !set("WAYLAND_DISPLAY") => Server::X11,
+            WindowSystem::Auto if set("GAMESCOPE_WAYLAND_DISPLAY") && set("DISPLAY") => Server::X11,
+            WindowSystem::Auto => Server::Wayland,
+        }
     }
 }
 
 impl DisplayServer {
     /// `wayland` and `x11` open only that server; `auto` falls back to the other one when its pick will not open.
     fn open() -> Result<Self, String> {
-        let system = crate::settings::settings().window_system;
-        let wayland_there = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-        let first = server(system, |name| std::env::var_os(name));
-        let opened = match first {
-            Server::Wayland => wayland::Display::open().map(Self::Wayland),
-            Server::X11 => x11::Display::open().map(Self::X11),
-        };
-        let err = match opened {
-            Ok(d) => {
-                if system == WindowSystem::Auto && first == Server::X11 && wayland_there("WAYLAND_DISPLAY") {
-                    tracing::info!("under gamescope: the window is on its Xwayland, where gamescope offers HDR10");
+        #[cfg(windows)]
+        {
+            return crate::win32_window::Display::open().map(Self::Win32);
+        }
+        #[cfg(not(windows))]
+        {
+            let system = crate::settings::settings().window_system;
+            let wayland_there = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+            let first = server(system, |name| std::env::var_os(name));
+            let opened = match first {
+                Server::Wayland => wayland::Display::open().map(Self::Wayland),
+                Server::X11 => x11::Display::open().map(Self::X11),
+            };
+            let err = match opened {
+                Ok(d) => {
+                    if system == WindowSystem::Auto && first == Server::X11 && wayland_there("WAYLAND_DISPLAY") {
+                        tracing::info!("under gamescope: the window is on its Xwayland, where gamescope offers HDR10");
+                    }
+                    return Ok(d);
                 }
-                return Ok(d);
+                Err(e) if system != WindowSystem::Auto => return Err(e),
+                Err(e) => e,
+            };
+            match first {
+                Server::Wayland => {
+                    tracing::warn!(error = %err, "Wayland unavailable; falling back to X11");
+                    x11::Display::open().map(Self::X11).map_err(|x| format!("Wayland: {err}; X11 fallback: {x}"))
+                }
+                Server::X11 if wayland_there("WAYLAND_DISPLAY") => {
+                    tracing::warn!(error = %err, "gamescope's Xwayland unavailable; falling back to Wayland, without HDR10");
+                    wayland::Display::open().map(Self::Wayland).map_err(|w| format!("X11: {err}; Wayland fallback: {w}"))
+                }
+                Server::X11 => Err(err),
             }
-            Err(e) if system != WindowSystem::Auto => return Err(e),
-            Err(e) => e,
-        };
-        match first {
-            Server::Wayland => {
-                tracing::warn!(error = %err, "Wayland unavailable; falling back to X11");
-                x11::Display::open().map(Self::X11).map_err(|x| format!("Wayland: {err}; X11 fallback: {x}"))
-            }
-            Server::X11 if wayland_there("WAYLAND_DISPLAY") => {
-                tracing::warn!(error = %err, "gamescope's Xwayland unavailable; falling back to Wayland, without HDR10");
-                wayland::Display::open().map(Self::Wayland).map_err(|w| format!("X11: {err}; Wayland fallback: {w}"))
-            }
-            Server::X11 => Err(err),
         }
     }
 
@@ -182,6 +207,8 @@ impl DisplayServer {
         match self {
             Self::Wayland(d) => d.screen_size(),
             Self::X11(d) => Some(d.screen_size()),
+            #[cfg(windows)]
+            Self::Win32(d) => Some(d.screen_size()),
         }
     }
 
@@ -201,6 +228,10 @@ impl DisplayServer {
             Self::X11(d) => d
                 .create_window(width, height, name, fullscreen)
                 .map(WindowHandle::X11),
+            #[cfg(windows)]
+            Self::Win32(d) => d
+                .create_window(width, height, name, fullscreen)
+                .map(WindowHandle::Win32),
         }
     }
 
@@ -208,6 +239,8 @@ impl DisplayServer {
         match (self, handle) {
             (Self::Wayland(d), WindowHandle::Wayland(_)) => d.map(),
             (Self::X11(d), WindowHandle::X11(xid)) => d.map(xid),
+            #[cfg(windows)]
+            (Self::Win32(d), WindowHandle::Win32(hwnd)) => d.map(hwnd),
             _ => {}
         }
     }
@@ -234,6 +267,11 @@ pub fn title_window() -> Option<NativeWindow> {
             connection: d.connection(),
             window: xid,
         }),
+        #[cfg(windows)]
+        (DisplayServer::Win32(d), WindowHandle::Win32(hwnd)) => Some(NativeWindow::Win32 {
+            hinstance: d.hinstance(),
+            hwnd,
+        }),
         _ => None,
     }
 }
@@ -247,6 +285,10 @@ pub fn with_probe_surface<R>(f: impl FnOnce(NativeWindow) -> R) -> Option<R> {
         DisplayServer::X11(d) => d.with_bare_window(|window| {
             f(NativeWindow::X11 { connection: d.connection(), window })
         }),
+        #[cfg(windows)]
+        DisplayServer::Win32(d) => d.with_bare_window(|hwnd| {
+            f(NativeWindow::Win32 { hinstance: d.hinstance(), hwnd })
+        }),
     };
     made.map_err(|error| tracing::warn!(%error, "no probe surface")).ok()
 }
@@ -257,6 +299,8 @@ pub fn display_luminances() -> Result<Vec<(crate::wayland::Luminance, String)>, 
     match display()? {
         DisplayServer::Wayland(d) => d.output_luminances(),
         DisplayServer::X11(_) => Err("X11 reports no display luminance".into()),
+        #[cfg(windows)]
+        DisplayServer::Win32(_) => Err("Win32 reports no Wayland display luminance".into()),
     }
 }
 
@@ -273,6 +317,12 @@ pub fn set_fullscreen(fullscreen: bool) {
         (DisplayServer::Wayland(d), _) => d.set_fullscreen(fullscreen),
         (DisplayServer::X11(d), Some(WindowHandle::X11(w))) => d.set_fullscreen(w, fullscreen),
         (DisplayServer::X11(_), _) => {}
+        #[cfg(windows)]
+        (DisplayServer::Win32(d), Some(WindowHandle::Win32(hwnd))) => {
+            d.set_fullscreen(hwnd, fullscreen)
+        }
+        #[cfg(windows)]
+        (DisplayServer::Win32(_), _) => {}
     });
 }
 
@@ -280,6 +330,8 @@ pub fn client_size() -> Option<(u32, u32)> {
     match display().ok()? {
         DisplayServer::Wayland(d) => d.client_size(),
         DisplayServer::X11(_) => None,
+        #[cfg(windows)]
+        DisplayServer::Win32(d) => d.client_size(),
     }
 }
 
@@ -287,6 +339,8 @@ pub fn size_line() -> Option<String> {
     match display().ok()? {
         DisplayServer::Wayland(d) => Some(d.size_line()),
         DisplayServer::X11(_) => None,
+        #[cfg(windows)]
+        DisplayServer::Win32(d) => Some(d.size_line()),
     }
 }
 
@@ -304,6 +358,8 @@ pub fn focused() -> bool {
     match (display().ok(), handle) {
         (Some(DisplayServer::Wayland(d)), WindowHandle::Wayland(_)) => d.focused(),
         (Some(DisplayServer::X11(d)), WindowHandle::X11(xid)) => d.focus() == Some(xid),
+        #[cfg(windows)]
+        (Some(DisplayServer::Win32(d)), WindowHandle::Win32(hwnd)) => d.focused(hwnd),
         _ => false,
     }
 }
@@ -315,6 +371,8 @@ pub fn keys_down() -> Vec<u8> {
             .keymap()
             .map(|keymap| crate::keys::held(&keymap))
             .unwrap_or_default(),
+        #[cfg(windows)]
+        Some(DisplayServer::Win32(d)) => d.keys_down(),
         None => Vec::new(),
     };
     down.extend(
@@ -350,6 +408,8 @@ fn layout_character(vk: u8) -> Option<u32> {
     match display().ok() {
         Some(DisplayServer::Wayland(d)) => d.key_character(vk),
         Some(DisplayServer::X11(d)) => d.key_character(vk),
+        #[cfg(windows)]
+        Some(DisplayServer::Win32(d)) => d.key_character(vk),
         None => None,
     }
 }
@@ -364,6 +424,8 @@ pub fn key_down(vk: u8) -> bool {
             .keymap()
             .map(|keymap| crate::keys::held_contains(&keymap, vk))
             .unwrap_or(false),
+        #[cfg(windows)]
+        Some(DisplayServer::Win32(d)) => d.key_down(vk),
         None => false,
     };
     down || INJECTED_KEYS
@@ -382,6 +444,8 @@ pub fn pointer() -> Option<Pointer> {
                 ..p
             }
         }),
+        #[cfg(windows)]
+        (DisplayServer::Win32(d), WindowHandle::Win32(hwnd)) => d.pointer(hwnd),
         _ => None,
     }
 }
@@ -390,6 +454,8 @@ pub fn take_wheel() -> i32 {
     match display().ok() {
         Some(DisplayServer::Wayland(d)) => d.take_wheel(),
         Some(DisplayServer::X11(_)) => X11_WHEEL.swap(0, Ordering::Relaxed),
+        #[cfg(windows)]
+        Some(DisplayServer::Win32(d)) => d.take_wheel(),
         None => 0,
     }
 }
@@ -400,6 +466,11 @@ pub fn warp_pointer(x: i32, y: i32) -> Option<(i32, i32)> {
             d.warp_pointer(xid, i16::try_from(x).ok()?, i16::try_from(y).ok()?);
             d.pointer(xid).filter(|p| p.same_screen).map(|p| (p.x, p.y))
         }
+        #[cfg(windows)]
+        (DisplayServer::Win32(d), WindowHandle::Win32(hwnd)) => {
+            d.warp_pointer(hwnd, x, y);
+            d.pointer(hwnd).filter(|p| p.same_screen).map(|p| (p.x, p.y))
+        }
         _ => None,
     }
 }
@@ -408,6 +479,10 @@ pub fn hide_cursor(hidden: bool) {
     match (display().ok(), title_handle()) {
         (Some(DisplayServer::Wayland(d)), Some(WindowHandle::Wayland(_))) => d.hide_cursor(hidden),
         (Some(DisplayServer::X11(d)), Some(WindowHandle::X11(xid))) => d.hide_cursor(xid, hidden),
+        #[cfg(windows)]
+        (Some(DisplayServer::Win32(d)), Some(WindowHandle::Win32(hwnd))) => {
+            d.hide_cursor(hwnd, hidden)
+        }
         _ => {}
     }
 }
@@ -420,6 +495,10 @@ pub fn set_pointer_locked(locked: bool) {
             d.set_pointer_locked(locked)
         }
         (Some(DisplayServer::X11(d)), Some(WindowHandle::X11(xid))) => d.hide_cursor(xid, locked),
+        #[cfg(windows)]
+        (Some(DisplayServer::Win32(d)), Some(WindowHandle::Win32(hwnd))) => {
+            d.set_pointer_locked(hwnd, locked)
+        }
         _ => {}
     }
 }
@@ -443,6 +522,11 @@ pub fn set_pointer_confined(confined: bool) -> bool {
             d.set_pointer_confined(confined);
             true
         }
+        #[cfg(windows)]
+        (Some(DisplayServer::Win32(d)), Some(WindowHandle::Win32(hwnd))) => {
+            d.set_pointer_confined(hwnd, confined);
+            true
+        }
         _ => false,
     }
 }
@@ -451,6 +535,8 @@ pub fn take_pointer_delta() -> Option<(i32, i32)> {
     match display().ok()? {
         DisplayServer::Wayland(d) => Some(d.take_pointer_delta()),
         DisplayServer::X11(_) => None,
+        #[cfg(windows)]
+        DisplayServer::Win32(d) => Some(d.take_pointer_delta()),
     }
 }
 
@@ -644,6 +730,8 @@ pub unsafe extern "win64" fn CreateWindowExA(
     let (backend, id) = match handle {
         WindowHandle::Wayland(surface) => ("wayland", surface),
         WindowHandle::X11(xid) => ("x11", xid as usize),
+        #[cfg(windows)]
+        WindowHandle::Win32(hwnd) => ("win32", hwnd),
     };
     // The title's size is its outer size on Windows; here it is the client size.
     tracing::info!(
@@ -951,6 +1039,10 @@ pub unsafe extern "win64" fn GetClientRect(hwnd: usize, rect: *mut RECT) -> i32 
         (DisplayServer::Wayland(d), WindowHandle::Wayland(_)) => {
             d.client_size().map(|(w, h)| (w as i32, h as i32))
         }
+        #[cfg(windows)]
+        (DisplayServer::Win32(d), WindowHandle::Win32(_)) => {
+            d.client_size().map(|(w, h)| (w as i32, h as i32))
+        }
         _ => None,
     });
     let Some((right, bottom)) = size.filter(|_| !rect.is_null()) else {
@@ -971,6 +1063,19 @@ pub unsafe extern "win64" fn ClientToScreen(hwnd: usize, point: *mut [i32; 2]) -
         };
         point[0] += x;
         point[1] += y;
+        return 1;
+    }
+    #[cfg(windows)]
+    if let (Some(w), Ok(DisplayServer::Win32(d))) = (title(hwnd), display())
+        && let WindowHandle::Win32(real_hwnd) = w.handle
+    {
+        let Some(point) = (unsafe { point.as_mut() }) else {
+            return 0;
+        };
+        let Some((x, y)) = d.client_to_screen(real_hwnd, point[0], point[1]) else {
+            return 0;
+        };
+        *point = [x, y];
         return 1;
     }
     let Some((d, xid)) = x11_window(hwnd, "ClientToScreen") else {
@@ -1021,6 +1126,12 @@ pub extern "win64" fn MonitorFromWindow(hwnd: usize, flags: u32) -> usize {
     if virtual_present(hwnd) {
         return MONITOR_TAG;
     }
+    #[cfg(windows)]
+    if let (Some(w), Ok(DisplayServer::Win32(d))) = (title(hwnd), display())
+        && let WindowHandle::Win32(real_hwnd) = w.handle
+    {
+        return d.monitor_from_window(real_hwnd, flags);
+    }
     const CALL: &str = "MonitorFromWindow";
     let Some((d, xid)) = x11_window(hwnd, CALL) else {
         return 0;
@@ -1042,6 +1153,10 @@ pub unsafe extern "win64" fn GetMonitorInfoW(monitor: usize, info: *mut MONITORI
     };
     if info.cbSize < size_of::<MONITORINFO>() as u32 {
         return 0;
+    }
+    #[cfg(windows)]
+    if monitor != 0 && (monitor & !0xffff_ffff) != MONITOR_TAG {
+        return crate::win32_window::get_monitor_info(monitor, info);
     }
     if (monitor & !0xffff_ffff) != MONITOR_TAG {
         return 0;

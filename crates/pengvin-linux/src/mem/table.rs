@@ -281,20 +281,11 @@ fn hold_at(at: usize, len: usize, flags: libc::c_int) -> usize {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Memory::{
-            MEM_DECOMMIT, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
-        };
         if flags & MAP_FIXED != 0 && at != 0 {
-            // Decommit back to reserved state.
-            // SAFETY: `at..at + len` is inside a reservation this table holds.
-            if unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0 {
-                return at;
-            }
-            return 0;
+            super::win_mem::return_to_reserved(at, len)
+        } else {
+            super::win_mem::reserve_space(at, len)
         }
-        // SAFETY: reserving virtual address space with `PAGE_NOACCESS`.
-        let got = unsafe { VirtualAlloc(at as *const _, len, MEM_RESERVE, PAGE_NOACCESS) };
-        got as usize
     }
 }
 
@@ -310,14 +301,7 @@ fn munmap(at: usize, len: usize) -> bool {
     #[cfg(windows)]
     {
         let _ = len;
-        // SAFETY: `at` is the base of a `VirtualAlloc` reservation.
-        unsafe {
-            windows_sys::Win32::System::Memory::VirtualFree(
-                at as *mut _,
-                0,
-                windows_sys::Win32::System::Memory::MEM_RELEASE,
-            ) != 0
-        }
+        super::win_mem::release_range(at, len)
     }
 }
 
@@ -1018,18 +1002,11 @@ impl Table {
                         as usize
                 };
                 #[cfg(windows)]
-                let got = {
-                    use windows_sys::Win32::System::Memory::{MEM_COMMIT, VirtualAlloc};
-                    // SAFETY: `start..run.end` lies inside an existing reservation.
-                    unsafe {
-                        VirtualAlloc(
-                            start as *const _,
-                            n,
-                            MEM_COMMIT,
-                            super::win_protect_from_bits(access.bits()),
-                        ) as usize
-                    }
-                };
+                let got = super::win_mem::commit_anon(
+                    start,
+                    n,
+                    super::win_protect_from_bits(access.bits()),
+                );
                 if got == start
                     && let Some(watch) = held.watch
                 {
@@ -1084,6 +1061,9 @@ impl Table {
         if self.any(range.clone(), Run::shows) {
             return Err(Refused::Stores);
         }
+        #[cfg(windows)]
+        let overhangs = super::win_mem::split_overhanging_mapped_views(range.start, range.end)
+            .map_err(Refused::Kernel)?;
         bits::unreadable(range.clone());
         let method = self.replacing(range.clone());
         let replaced = dirty::replace(range.start, range.end, method, || {
@@ -1093,10 +1073,14 @@ impl Table {
             Ok(())
         });
         if let Err(refused) = replaced {
+            #[cfg(windows)]
+            self.remap_overhangs(&range, &overhangs);
             self.rebit(range);
             return Err(refused);
         }
         self.set(range.start, range.end, RESERVED, &(base..held.end));
+        #[cfg(windows)]
+        self.remap_overhangs(&range, &overhangs);
         Ok(())
     }
 

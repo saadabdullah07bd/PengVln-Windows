@@ -4,9 +4,9 @@ use std::ffi::CStr;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(windows)]
-type OwnedFd = std::fs::File;
+type OwnedFd = pengvin_linux::mem::WinSection;
 #[cfg(windows)]
-type RawFd = i32;
+type RawFd = isize;
 use std::sync::Arc;
 use pengvin_probe::{Mutex, MutexGuard};
 
@@ -130,20 +130,20 @@ impl Provider {
     pub(crate) fn pages_from(&self, pool: u64) -> Option<PagesFrom> {
         match self {
             Self::Driver(driver) => Some(PagesFrom {
-                fd: driver.pages.drm_fd,
+                fd: driver.pages.drm_fd as _,
                 card: true,
             }),
             Self::Arena(memory) => memory.ram().pools.get(&pool).map(|pool| PagesFrom {
                 #[cfg(unix)]
                 fd: pool.fd.as_raw_fd(),
                 #[cfg(windows)]
-                fd: -1,
+                fd: pool.fd.handle_isize(),
                 card: false,
             }),
         }
     }
 
-    pub(crate) fn memory_fd(&self, memory: VkDeviceMemory, fd: &mut RawFd) -> VkResult {
+    pub(crate) fn memory_fd(&self, memory: VkDeviceMemory, fd: &mut i32) -> VkResult {
         match self {
             Self::Driver(driver) => driver.memory_fd(memory, fd),
             Self::Arena(_) => VK_ERROR_FEATURE_NOT_PRESENT,
@@ -278,7 +278,7 @@ impl Driver {
         }
     }
 
-    fn memory_fd(&self, memory: VkDeviceMemory, fd: &mut RawFd) -> VkResult {
+    fn memory_fd(&self, memory: VkDeviceMemory, fd: &mut i32) -> VkResult {
         let info = VkMemoryGetFdInfoKHR {
             sType: VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
             pNext: std::ptr::null(),
@@ -379,6 +379,7 @@ struct Source {
 struct Ram {
     pools: HashMap<u64, Pool>,
     made: u64,
+    #[cfg(unix)]
     /// The file stays open while any of this arena's pools can be mapped.
     backing: Option<Arc<OwnedFd>>,
     end: u64,
@@ -508,28 +509,26 @@ impl PoolWindow {
     }
 
     // Only free can punch holes. Cache positive probes until then.
+    #[cfg(unix)]
     fn backed(&self, start: u64) -> bool {
         let page = start / PAGE;
         let bits = &self.backed[(page / 64) as usize];
         let bit = 1 << (page % 64);
         if bits.get() & bit == 0 {
-            #[cfg(unix)]
-            {
-                let at = (self.base + start as usize) as *mut _;
-                let mut resident = 0;
-                // SAFETY: this is one aligned page in the mapped prefix, so mincore writes one byte.
-                if unsafe { libc::mincore(at, PAGE as usize, &mut resident) } != 0 || resident & 1 == 0 {
-                    return false;
-                }
-            }
-            #[cfg(windows)]
-            {
-                let _ = start;
+            let at = (self.base + start as usize) as *mut _;
+            let mut resident = 0;
+            // SAFETY: this is one aligned page in the mapped prefix, so mincore writes one byte.
+            if unsafe { libc::mincore(at, PAGE as usize, &mut resident) } != 0 || resident & 1 == 0 {
                 return false;
             }
             bits.set(bits.get() | bit);
         }
         true
+    }
+
+    #[cfg(windows)]
+    fn backed(&self, _start: u64) -> bool {
+        false
     }
 }
 
@@ -613,10 +612,10 @@ impl feed::Title for Shown {
         let Some(pool) = self.pools.get(&pool) else {
             return Ok(false);
         };
-        let offset = pool.file_range(offset, out.len())?;
-        read_full(out, offset, |out, offset| {
-            #[cfg(unix)]
-            {
+        #[cfg(unix)]
+        {
+            let offset = pool.file_range(offset, out.len())?;
+            read_full(out, offset, |out, offset| {
                 let offset = libc::off_t::try_from(offset)
                     .ok()
                     .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
@@ -633,43 +632,61 @@ impl feed::Title for Shown {
                 } else {
                     Ok(got as usize)
                 }
+            })
+            .map(|()| true)
+        }
+        #[cfg(windows)]
+        {
+            let _ = pool.file_range(offset, out.len())?;
+            if pool.fd.read(offset as usize, out) {
+                Ok(true)
+            } else {
+                Err(VK_ERROR_MEMORY_MAP_FAILED)
             }
-            #[cfg(windows)]
-            {
-                std::os::windows::fs::FileExt::seek_read(&*pool.fd, out, offset)
-            }
-        })
-        .map(|()| true)
+        }
     }
 
     fn changed_page_ptr(&self, pool: u64, offset: u64) -> Result<feed::PagePtr, VkResult> {
-        let (pool_start, pool_bytes) = if let Some((id, start, bytes)) = self.last_pool.get()
-            && id == pool
+        #[cfg(windows)]
         {
-            (start, bytes)
-        } else {
             let Some(made) = self.pools.get(&pool) else {
                 return Ok(feed::PagePtr::Missing);
             };
-            self.last_pool.set(Some((pool, made.start, made.bytes)));
-            (made.start, made.bytes)
-        };
-        if offset
-            .checked_add(PAGE)
-            .is_none_or(|end| end > pool_bytes)
+            if offset.checked_add(PAGE).is_none_or(|end| end > made.bytes) {
+                return Err(VK_ERROR_MEMORY_MAP_FAILED);
+            }
+            return Ok(feed::PagePtr::Direct(made.fd.ptr_at(offset as usize)));
+        }
+        #[cfg(unix)]
         {
-            return Err(VK_ERROR_MEMORY_MAP_FAILED);
+            let (pool_start, pool_bytes) = if let Some((id, start, bytes)) = self.last_pool.get()
+                && id == pool
+            {
+                (start, bytes)
+            } else {
+                let Some(made) = self.pools.get(&pool) else {
+                    return Ok(feed::PagePtr::Missing);
+                };
+                self.last_pool.set(Some((pool, made.start, made.bytes)));
+                (made.start, made.bytes)
+            };
+            if offset
+                .checked_add(PAGE)
+                .is_none_or(|end| end > pool_bytes)
+            {
+                return Err(VK_ERROR_MEMORY_MAP_FAILED);
+            }
+            let start = pool_start + offset;
+            let Some(window) = &self.window else {
+                return Ok(feed::PagePtr::Fallback);
+            };
+            if !aligned(start) || start >= window.mapped || !window.backed(start) {
+                return Ok(feed::PagePtr::Fallback);
+            }
+            Ok(feed::PagePtr::Direct(
+                (window.base + start as usize) as *const u8,
+            ))
         }
-        let start = pool_start + offset;
-        let Some(window) = &self.window else {
-            return Ok(feed::PagePtr::Fallback);
-        };
-        if !aligned(start) || start >= window.mapped || !window.backed(start) {
-            return Ok(feed::PagePtr::Fallback);
-        }
-        Ok(feed::PagePtr::Direct(
-            (window.base + start as usize) as *const u8,
-        ))
     }
 
     fn changed_page_run(
@@ -678,117 +695,149 @@ impl feed::Title for Shown {
         offset: u64,
         max_pages: usize,
     ) -> Result<feed::PageRun, VkResult> {
-        let (pool_start, pool_bytes) = if let Some((id, start, bytes)) = self.last_pool.get()
-            && id == pool
+        #[cfg(windows)]
         {
-            (start, bytes)
-        } else {
             let Some(made) = self.pools.get(&pool) else {
                 return Ok(feed::PageRun::Missing);
             };
-            self.last_pool.set(Some((pool, made.start, made.bytes)));
-            (made.start, made.bytes)
-        };
-        if offset
-            .checked_add(PAGE)
-            .is_none_or(|end| end > pool_bytes)
+            if offset.checked_add(PAGE).is_none_or(|end| end > made.bytes) {
+                return Err(VK_ERROR_MEMORY_MAP_FAILED);
+            }
+            let pages = (((made.bytes - offset) / PAGE) as usize)
+                .min(max_pages)
+                .max(1);
+            return Ok(feed::PageRun::Direct {
+                ptr: made.fd.ptr_at(offset as usize),
+                pages,
+            });
+        }
+        #[cfg(unix)]
         {
-            return Err(VK_ERROR_MEMORY_MAP_FAILED);
-        }
-        let start = pool_start + offset;
-        let Some(window) = &self.window else {
-            return Ok(feed::PageRun::Fallback);
-        };
-        if !aligned(start) || start >= window.mapped || !window.backed(start) {
-            return Ok(feed::PageRun::Fallback);
-        }
-        let pool_avail = ((pool_bytes - offset) / PAGE) as usize;
-        let win_avail = ((window.mapped - start) / PAGE) as usize;
-        let cap = max_pages.min(pool_avail).min(win_avail).max(1);
-        let mut pages = 1usize;
-        while pages < cap {
-            let page_idx = (start / PAGE) + pages as u64;
-            let word_idx = (page_idx / 64) as usize;
-            let bit_idx = (page_idx % 64) as u32;
-            let bits = window.backed[word_idx].get();
-            if bit_idx == 0 && bits == u64::MAX {
-                pages = (pages + 64).min(cap);
-                continue;
+            let (pool_start, pool_bytes) = if let Some((id, start, bytes)) = self.last_pool.get()
+                && id == pool
+            {
+                (start, bytes)
+            } else {
+                let Some(made) = self.pools.get(&pool) else {
+                    return Ok(feed::PageRun::Missing);
+                };
+                self.last_pool.set(Some((pool, made.start, made.bytes)));
+                (made.start, made.bytes)
+            };
+            if offset
+                .checked_add(PAGE)
+                .is_none_or(|end| end > pool_bytes)
+            {
+                return Err(VK_ERROR_MEMORY_MAP_FAILED);
             }
-            let shifted = bits >> bit_idx;
-            if shifted == 0 {
-                break;
+            let start = pool_start + offset;
+            let Some(window) = &self.window else {
+                return Ok(feed::PageRun::Fallback);
+            };
+            if !aligned(start) || start >= window.mapped || !window.backed(start) {
+                return Ok(feed::PageRun::Fallback);
             }
-            let ones = shifted.trailing_ones() as usize;
-            pages = (pages + ones).min(cap);
-            if bit_idx as usize + ones < 64 {
-                break;
+            let pool_avail = ((pool_bytes - offset) / PAGE) as usize;
+            let win_avail = ((window.mapped - start) / PAGE) as usize;
+            let cap = max_pages.min(pool_avail).min(win_avail).max(1);
+            let mut pages = 1usize;
+            while pages < cap {
+                let page_idx = (start / PAGE) + pages as u64;
+                let word_idx = (page_idx / 64) as usize;
+                let bit_idx = (page_idx % 64) as u32;
+                let bits = window.backed[word_idx].get();
+                if bit_idx == 0 && bits == u64::MAX {
+                    pages = (pages + 64).min(cap);
+                    continue;
+                }
+                let shifted = bits >> bit_idx;
+                if shifted == 0 {
+                    break;
+                }
+                let ones = shifted.trailing_ones() as usize;
+                pages = (pages + ones).min(cap);
+                if bit_idx as usize + ones < 64 {
+                    break;
+                }
             }
+            Ok(feed::PageRun::Direct {
+                ptr: (window.base + start as usize) as *const u8,
+                pages,
+            })
         }
-        Ok(feed::PageRun::Direct {
-            ptr: (window.base + start as usize) as *const u8,
-            pages,
-        })
     }
 
     fn read_changed(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
         let Some(made) = self.pools.get(&pool) else {
             return Ok(false);
         };
-        let start = made.file_range(offset, out.len())?;
-        let Some(window) = &self.window else {
-            return self.read(pool, offset, out);
-        };
-        if out.len() != PAGE as usize
-            || !aligned(start)
-            || start >= window.mapped
-            || !window.backed(start)
+        #[cfg(windows)]
         {
-            return self.read(pool, offset, out);
+            let _ = made.file_range(offset, out.len())?;
+            if made.fd.read_atomic(offset as usize, out) {
+                return Ok(true);
+            }
+            return Err(VK_ERROR_MEMORY_MAP_FAILED);
         }
-        let src = (window.base + start as usize) as *const AtomicU64;
-        for (i, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            // SAFETY: The held closure locks Shown for the read. Free punches holes under
-            // that same lock, and the mapped prefix never shrinks. Each aligned x86-64
-            // load samples both 4-byte words once while the title writes via another VMA.
-            let word = unsafe { (*src.add(i)).load(Ordering::Relaxed) };
-            dst.copy_from_slice(&word.to_ne_bytes());
+        #[cfg(unix)]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            let start = made.file_range(offset, out.len())?;
+            let Some(window) = &self.window else {
+                return self.read(pool, offset, out);
+            };
+            if out.len() != PAGE as usize
+                || !aligned(start)
+                || start >= window.mapped
+                || !window.backed(start)
+            {
+                return self.read(pool, offset, out);
+            }
+            let src = (window.base + start as usize) as *const AtomicU64;
+            for (i, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                // SAFETY: The held closure locks Shown for the read. Free punches holes under
+                // that same lock, and the mapped prefix never shrinks. Each aligned x86-64
+                // load samples both 4-byte words once while the title writes via another VMA.
+                let word = unsafe { (*src.add(i)).load(Ordering::Relaxed) };
+                dst.copy_from_slice(&word.to_ne_bytes());
+            }
+            Ok(true)
         }
-        Ok(true)
     }
 
     fn write_pool(&self, pool: u64, offset: u64, bytes: &[u8]) -> Result<bool, VkResult> {
         let Some(pool) = self.pools.get(&pool) else {
             return Ok(false);
         };
-        let (mut bytes, mut offset) = (bytes, pool.file_range(offset, bytes.len())?);
-        while !bytes.is_empty() {
-            #[cfg(unix)]
-            let put = {
-                let at = libc::off_t::try_from(offset).ok().ok_or(VK_ERROR_MEMORY_MAP_FAILED)?;
-                unsafe {
-                    libc::pwrite(pool.fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), at)
-                }
-            };
-            #[cfg(windows)]
-            let put = match std::os::windows::fs::FileExt::seek_write(&*pool.fd, bytes, offset) {
-                Ok(n) => n as isize,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => -1,
-                Err(_) => return Err(VK_ERROR_MEMORY_MAP_FAILED),
-            };
-            match put {
-                0 => return Err(VK_ERROR_MEMORY_MAP_FAILED),
-                put if put > 0 => {
-                    offset += put as u64;
-                    bytes = &bytes[put as usize..];
-                }
-                _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-                _ => return Err(VK_ERROR_MEMORY_MAP_FAILED),
+        #[cfg(windows)]
+        {
+            let _ = pool.file_range(offset, bytes.len())?;
+            if pool.fd.write(offset as usize, bytes) {
+                return Ok(true);
             }
+            return Err(VK_ERROR_MEMORY_MAP_FAILED);
         }
-        Ok(true)
+        #[cfg(unix)]
+        {
+            let (mut bytes, mut offset) = (bytes, pool.file_range(offset, bytes.len())?);
+            while !bytes.is_empty() {
+                let at = libc::off_t::try_from(offset).ok().ok_or(VK_ERROR_MEMORY_MAP_FAILED)?;
+                let put = unsafe {
+                    libc::pwrite(pool.fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), at)
+                };
+                match put {
+                    0 => return Err(VK_ERROR_MEMORY_MAP_FAILED),
+                    put if put > 0 => {
+                        offset += put as u64;
+                        bytes = &bytes[put as usize..];
+                    }
+                    _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => return Err(VK_ERROR_MEMORY_MAP_FAILED),
+                }
+            }
+            Ok(true)
+        }
     }
 
     #[cfg(unix)]
@@ -852,6 +901,7 @@ impl feed::Title for Shown {
     }
 }
 
+#[cfg(unix)]
 fn read_full(
     mut out: &mut [u8],
     mut offset: u64,
@@ -893,15 +943,15 @@ impl Ram {
         if !grain.is_power_of_two() || grain < PAGE || bytes == 0 || !aligned(bytes) {
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
-        let Some(end) = self
-            .end
-            .checked_add(bytes)
-            .and_then(|end| libc::off_t::try_from(end).ok())
-        else {
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-        };
         #[cfg(unix)]
-        let fd = {
+        let (fd, start, next_end) = {
+            let Some(end) = self
+                .end
+                .checked_add(bytes)
+                .and_then(|end| libc::off_t::try_from(end).ok())
+            else {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
             if self.backing.is_none() {
                 let fd = unsafe { libc::memfd_create(c"pengvin-pools".as_ptr(), libc::MFD_CLOEXEC) };
                 if fd < 0 {
@@ -913,20 +963,25 @@ impl Ram {
             if unsafe { libc::ftruncate(fd.as_raw_fd(), end) } != 0 {
                 return pool_file_error("ftruncate", VK_ERROR_OUT_OF_HOST_MEMORY);
             }
-            fd
+            (fd.clone(), self.end, end as u64)
         };
         #[cfg(windows)]
-        let fd: &Arc<OwnedFd> = {
-            let _ = end;
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        let (fd, start, next_end) = {
+            let Ok(size) = usize::try_from(bytes) else {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            let Ok(section) = pengvin_linux::mem::WinSection::new(size) else {
+                return pool_file_error("CreateFileMappingW", VK_ERROR_OUT_OF_HOST_MEMORY);
+            };
+            (section, 0u64, self.end.saturating_add(bytes))
         };
         let made = Pool {
-            fd: fd.clone(),
-            start: self.end,
+            fd,
+            start,
             bytes,
             grain,
         };
-        self.end = end as u64;
+        self.end = next_end;
         self.made += 1;
         let mut told = self.told();
         if made.start == 0 {

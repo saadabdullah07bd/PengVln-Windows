@@ -361,6 +361,12 @@ impl GpuDumps {
     // The PCI link points at a particular devcdN. Never attribute a surviving
     // dump to this run or clear an earlier dump before preserving its contents.
     pub fn collect(&mut self, gpus: &[Gpu], to: &Path, before: bool, note: impl Fn(&str)) {
+        #[cfg(not(unix))]
+        {
+            let _ = (gpus, to, before, note);
+            return;
+        }
+        #[cfg(unix)]
         for (index, gpu) in gpus.iter().enumerate() {
             let source = gpu.sysfs.join("devcoredump/data");
             let path = match source.canonicalize() {

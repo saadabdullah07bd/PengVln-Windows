@@ -1178,8 +1178,8 @@ fn write_raw(
         flags: 0,
         marker,
     };
-    // SAFETY: `cmd` is an open Vulkan command buffer and `ring.device_address` covers `2 * slots` dwords.
-    unsafe { (vk.fns.cmd_write_marker)(cmd, &info) };
+    // SAFETY: `cmd` is an open Vulkan command buffer and `ring` covers `2 * slots` dwords.
+    unsafe { vk.fns.write_marker_to_buffer(cmd, &info, ring.buffer, 4 * slot as u64) };
 }
 
 #[cfg(test)]

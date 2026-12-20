@@ -24,9 +24,15 @@ pub fn index() -> Option<u32> {
 
 pub fn title_block() -> Option<usize> {
     let index = index()?;
-    let array: usize;
-    // SAFETY: reads TEB.ThreadLocalStoragePointer, as the title's own code does.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    #[cfg(unix)]
+    let array = {
+        let array: usize;
+        // SAFETY: reads TEB.ThreadLocalStoragePointer, as the title's own code does.
+        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+        array
+    };
+    #[cfg(windows)]
+    let array = crate::teb_peb::win_title_tls_array();
     if array == 0 {
         return None;
     }

@@ -121,6 +121,7 @@ pub const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: VkStructureType = 1_000_0
 pub const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: VkStructureType = 1_000_001_001;
 pub const VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR: VkStructureType = 1_000_005_000;
 pub const VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: VkStructureType = 1_000_006_000;
+pub const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: VkStructureType = 1_000_009_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: VkStructureType = 1_000_059_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: VkStructureType = 1_000_059_001;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: VkStructureType = 1_000_060_000;
@@ -700,8 +701,10 @@ pub struct VkPhysicalDevicePCIBusInfoPropertiesEXT {
 
 const _: () = assert!(size_of::<VkPhysicalDevicePCIBusInfoPropertiesEXT>() == 32);
 
+pub const VK_DRIVER_ID_AMD_PROPRIETARY: u32 = 1;
 pub const VK_DRIVER_ID_MESA_RADV: u32 = 3;
 pub const VK_DRIVER_ID_NVIDIA_PROPRIETARY: u32 = 4;
+pub const VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -2451,6 +2454,15 @@ pub struct VkWaylandSurfaceCreateInfoKHR {
 }
 
 #[repr(C)]
+pub struct VkWin32SurfaceCreateInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub hinstance: *mut c_void,
+    pub hwnd: *mut c_void,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VkSurfaceCapabilitiesKHR {
     pub minImageCount: u32,
@@ -2610,6 +2622,12 @@ pub type PFN_vkCreateXcbSurfaceKHR = unsafe extern "system" fn(
 pub type PFN_vkCreateWaylandSurfaceKHR = unsafe extern "system" fn(
     VkInstance,
     *const VkWaylandSurfaceCreateInfoKHR,
+    *const c_void,
+    *mut VkSurfaceKHR,
+) -> VkResult;
+pub type PFN_vkCreateWin32SurfaceKHR = unsafe extern "system" fn(
+    VkInstance,
+    *const VkWin32SurfaceCreateInfoKHR,
     *const c_void,
     *mut VkSurfaceKHR,
 ) -> VkResult;
@@ -3355,6 +3373,7 @@ pub struct VkInstanceFns {
     pub destroy_surface_khr: Option<PFN_vkDestroySurfaceKHR>,
     pub create_xcb_surface_khr: Option<PFN_vkCreateXcbSurfaceKHR>,
     pub create_wayland_surface_khr: Option<PFN_vkCreateWaylandSurfaceKHR>,
+    pub create_win32_surface_khr: Option<PFN_vkCreateWin32SurfaceKHR>,
     pub get_physical_device_surface_support_khr: Option<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>,
     pub get_physical_device_surface_capabilities_khr:
         Option<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>,
@@ -3398,6 +3417,7 @@ impl VkInstanceFns {
             destroy_surface_khr: opt!(c"vkDestroySurfaceKHR"),
             create_xcb_surface_khr: opt!(c"vkCreateXcbSurfaceKHR"),
             create_wayland_surface_khr: opt!(c"vkCreateWaylandSurfaceKHR"),
+            create_win32_surface_khr: opt!(c"vkCreateWin32SurfaceKHR"),
             get_physical_device_surface_support_khr: opt!(
                 c"vkGetPhysicalDeviceSurfaceSupportKHR"
             ),

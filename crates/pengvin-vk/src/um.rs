@@ -310,6 +310,26 @@ unsafe impl Sync for Um {}
 /// The card's address of title address 0: [`TitleMemory::card_base`] of the provider, stored once
 /// by `load` before any title memory exists. Zero, its value before then, is identity.
 static CARD_BASE: AtomicU64 = AtomicU64::new(0);
+static ARENA_BUFFER: AtomicU64 = AtomicU64::new(0);
+static ARENA_ADDR_START: AtomicU64 = AtomicU64::new(0);
+static ARENA_ADDR_END: AtomicU64 = AtomicU64::new(0);
+
+/// Resolves a GPU virtual address inside the sparse Arena back to `(VkBuffer, byte_offset)`.
+/// Lock-free and allocation-free; returns `None` if no Arena is active or `gpu_va` is outside it.
+#[inline]
+pub fn arena_buffer_at(gpu_va: u64) -> Option<(crate::vk::ffi::VkBuffer, u64)> {
+    let buffer = ARENA_BUFFER.load(Ordering::Relaxed);
+    if buffer == 0 {
+        return None;
+    }
+    let start = ARENA_ADDR_START.load(Ordering::Relaxed);
+    let end = ARENA_ADDR_END.load(Ordering::Relaxed);
+    if gpu_va >= start && gpu_va < end {
+        Some((buffer, gpu_va - start))
+    } else {
+        None
+    }
+}
 
 /// Null stays null, so a zero address keeps meaning "none".
 #[inline]
@@ -871,6 +891,15 @@ fn load() -> Result<Um, String> {
         um.identity = (windows, kind);
     }
     CARD_BASE.store(memory.card_base(), Ordering::Relaxed);
+    if let Some(arena) = um.door.arena() {
+        let start = arena.base().wrapping_add(arena.origin());
+        let len = arena.span().saturating_sub(arena.origin());
+        ARENA_ADDR_START.store(start, Ordering::Relaxed);
+        ARENA_ADDR_END.store(start.wrapping_add(len), Ordering::Relaxed);
+        ARENA_BUFFER.store(arena.buffer(), Ordering::Release);
+    } else {
+        ARENA_BUFFER.store(0, Ordering::Release);
+    }
     tracing::info!(
         ram,
         vram = ?vram,
@@ -1223,7 +1252,7 @@ impl Um {
     }
 
     fn stored(&self, memory: u64, bytes: u64, card: bool) -> bool {
-        let mut fd = -1;
+        let mut fd = -1i32;
         let got = self.door.memory_fd(memory, &mut fd);
         if got != crate::vk::ffi::VK_SUCCESS || fd < 0 {
             tracing::warn!(mb = bytes >> 20, result = got, "unified memory: the driver's memory has no descriptor to map it from");
@@ -1231,7 +1260,7 @@ impl Um {
         }
         let store = pengvin_linux::mem::store(pengvin_linux::mem::Pages {
             kind: if card { pengvin_linux::mem::Kind::Card } else { pengvin_linux::mem::Kind::Ram },
-            fd,
+            fd: fd as _,
             ours: true,
             bytes: (bytes as usize).next_multiple_of(pengvin_linux::mem::PAGE),
             grain: (bytes as usize).next_power_of_two().max(pengvin_linux::mem::PAGE),

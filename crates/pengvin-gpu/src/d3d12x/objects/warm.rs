@@ -26,9 +26,8 @@ pub(crate) const MAX_INPUTS: usize = 65_536;
 const MAX_WARMED: usize = 4_096;
 
 pub(in crate::d3d12x) fn available() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| super::super::precompile::status_bytes(&s, "MemAvailable:"))
+    pengvin_linux::sys::memory_status()
+        .map(|(_, avail)| avail)
         .unwrap_or(4 << 30)
 }
 

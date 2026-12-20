@@ -1255,7 +1255,7 @@ impl<C: Card> Arena<C> {
     }
 }
 
-const fn usage(acceleration_structure: bool) -> VkFlags {
+pub(super) const fn usage(acceleration_structure: bool) -> VkFlags {
     if acceleration_structure {
         USAGE | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
     } else {

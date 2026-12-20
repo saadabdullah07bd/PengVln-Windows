@@ -373,10 +373,7 @@ pub(crate) fn parse_memtotal_bytes(meminfo: &str) -> Option<u64> {
 }
 
 pub(crate) fn host_memory_bytes() -> Option<u64> {
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        parse_memtotal_bytes(&text)
-    }
+    pengvin_linux::sys::memory_status().map(|(total, _)| total)
 }
 
 /// Tiers by host RAM:

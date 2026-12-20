@@ -459,6 +459,9 @@ impl VkContext {
         if has_surface && avail_inst_exts.contains("VK_KHR_wayland_surface") {
             enabled_inst_exts.push(c"VK_KHR_wayland_surface".as_ptr());
         }
+        if has_surface && avail_inst_exts.contains("VK_KHR_win32_surface") {
+            enabled_inst_exts.push(c"VK_KHR_win32_surface".as_ptr());
+        }
         if avail_inst_exts.contains("VK_EXT_debug_utils") {
             enabled_inst_exts.push(c"VK_EXT_debug_utils".as_ptr());
         }
@@ -1673,13 +1676,40 @@ impl VkContext {
         );
         let arena_facts = (!driver_maps_title_memory).then(|| {
             let (sparse_address_space, non_resident_strict) = ArenaFacts::sparse_limits(&props);
+            let sparse_binding = q_features2.features.sparseBinding != 0;
+            let sparse_residency_buffer = q_features2.features.sparseResidencyBuffer != 0;
+            let sparse_residency_aliased = q_features2.features.sparseResidencyAliased != 0;
+            let reported_max_buffer_size = max_buffer_size(&inst, physical_device);
+            let max_buffer_size = if reported_max_buffer_size < arena::SPAN
+                && sparse_binding
+                && sparse_residency_buffer
+                && sparse_residency_aliased
+                && sparse_queue.is_some()
+                && sparse_address_space >= arena::SPAN
+                && probe_sparse_buffer_span(
+                    device,
+                    &dev,
+                    &shared_families,
+                    exts.acceleration_structure,
+                    arena::SPAN,
+                )
+            {
+                tracing::info!(
+                    reported = format_args!("{reported_max_buffer_size:#x}"),
+                    probed = format_args!("{:#x}", arena::SPAN),
+                    "title memory: sparse buffer probe confirmed full arena span beyond maintenance4.maxBufferSize"
+                );
+                arena::SPAN
+            } else {
+                reported_max_buffer_size
+            };
             ArenaFacts {
-                sparse_binding: q_features2.features.sparseBinding != 0,
-                sparse_residency_buffer: q_features2.features.sparseResidencyBuffer != 0,
-                sparse_residency_aliased: q_features2.features.sparseResidencyAliased != 0,
+                sparse_binding,
+                sparse_residency_buffer,
+                sparse_residency_aliased,
                 sparse_queue: sparse_queue.is_some(),
                 sparse_address_space,
-                max_buffer_size: max_buffer_size(&inst, physical_device),
+                max_buffer_size,
                 card_memory: ArenaFacts::card_memory(&memory_properties, u32::MAX),
                 non_resident_strict,
             }
@@ -1722,7 +1752,7 @@ impl VkContext {
                     families: &shared_families,
                     memory: &memory_properties,
                     acceleration_structure: exts.acceleration_structure,
-                    capture_replay: en_vk12.bufferDeviceAddressCaptureReplay != 0,
+                    capture_replay: !cfg!(windows) && en_vk12.bufferDeviceAddressCaptureReplay != 0,
                 },
                 arena::SPAN,
             )
@@ -2794,6 +2824,50 @@ fn max_buffer_size(inst: &VkInstanceFns, physical: VkPhysicalDevice) -> u64 {
     };
     unsafe { (inst.get_physical_device_properties2)(physical, &mut props2) };
     maintenance4.maxBufferSize
+}
+
+/// Probes whether the driver actually creates a sparse aliased buffer covering `span` with a valid
+/// buffer device address even when `maintenance4.maxBufferSize` reports a smaller limit (e.g. 2 GiB
+/// on AMD's Windows Vulkan driver while sparse buffers span 128 GiB).
+fn probe_sparse_buffer_span(
+    device: VkDevice,
+    dev: &VkDeviceFns,
+    families: &[u32],
+    acceleration_structure: bool,
+    span: u64,
+) -> bool {
+    let info = VkBufferCreateInfo {
+        sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: VK_BUFFER_CREATE_SPARSE_BINDING_BIT
+            | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
+            | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT,
+        size: span,
+        usage: arena::usage(acceleration_structure),
+        sharingMode: if families.len() > 1 {
+            VK_SHARING_MODE_CONCURRENT
+        } else {
+            VK_SHARING_MODE_EXCLUSIVE
+        },
+        queueFamilyIndexCount: families.len() as u32,
+        pQueueFamilyIndices: families.as_ptr(),
+    };
+    let mut buffer = VK_NULL_HANDLE;
+    // SAFETY: `device` and `info` live for this call; any created buffer is destroyed below.
+    let made = unsafe { (dev.create_buffer)(device, &info, std::ptr::null(), &mut buffer) };
+    if made != VK_SUCCESS || buffer == VK_NULL_HANDLE {
+        return false;
+    }
+    let mut needs = VkMemoryRequirements::default();
+    unsafe { (dev.get_buffer_memory_requirements)(device, buffer, &mut needs) };
+    let addr_info = VkBufferDeviceAddressInfo {
+        sType: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        pNext: std::ptr::null(),
+        buffer,
+    };
+    let addr = unsafe { (dev.get_buffer_device_address)(device, &addr_info) };
+    unsafe { (dev.destroy_buffer)(device, buffer, std::ptr::null()) };
+    needs.size >= span && addr != 0 && addr.is_multiple_of(16)
 }
 
 fn probe_clock_for(extension: &'static std::ffi::CStr, domains: &[i32]) -> Option<&'static std::ffi::CStr> {

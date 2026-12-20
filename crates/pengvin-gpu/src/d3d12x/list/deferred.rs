@@ -73,20 +73,10 @@ pub(super) fn emit(
                 marks::end(cmd, mark);
             }
             DrawCall::Indirect { kind, range, count, max } => {
-                let (plain, counted) = match kind {
-                    indirect::ARG_DRAW => (Some(vk.fns.cmd_draw_indirect2), Some(vk.fns.cmd_draw_indirect_count2)),
-                    indirect::ARG_DRAW_INDEXED => {
-                        (Some(vk.fns.cmd_draw_indexed_indirect2), Some(vk.fns.cmd_draw_indexed_indirect_count2))
-                    }
-                    _ => (vk.fns.cmd_draw_mesh_tasks_indirect2, vk.fns.cmd_draw_mesh_tasks_indirect_count2),
-                };
                 let args = range.address;
                 let has_count = count.address != 0;
                 let range = VkStridedDeviceAddressRange { address: crate::um::to_gpu_va(range.address), ..range };
                 if has_count {
-                    let Some(f) = counted else {
-                        return false;
-                    };
                     let info = VkDrawIndirectCount2Info {
                         s_type: VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
                         p_next: std::ptr::null(),
@@ -97,12 +87,12 @@ pub(super) fn emit(
                         max_draw_count: max,
                     };
                     let mark = begin(Kind::IndirectDraw, [max, 0, 0], args);
-                    f(cmd, &info);
+                    let ok = vk.fns.draw_indirect_count(cmd, kind, &info);
                     marks::end(cmd, mark);
-                } else {
-                    let Some(f) = plain else {
+                    if !ok {
                         return false;
-                    };
+                    }
+                } else {
                     let info = VkDrawIndirect2Info {
                         s_type: VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
                         p_next: std::ptr::null(),
@@ -111,8 +101,11 @@ pub(super) fn emit(
                         draw_count: max,
                     };
                     let mark = begin(Kind::IndirectDraw, [max, 0, 0], args);
-                    f(cmd, &info);
+                    let ok = vk.fns.draw_indirect(cmd, kind, &info);
                     marks::end(cmd, mark);
+                    if !ok {
+                        return false;
+                    }
                 }
             }
             DrawCall::Dispatch([x, y, z]) => {
@@ -129,7 +122,7 @@ pub(super) fn emit(
                 };
                 for i in 0..count {
                     let mark = begin(Kind::IndirectDispatch, [0, 0, 0], va + stride * u64::from(i));
-                    (vk.fns.cmd_dispatch_indirect2)(cmd, &info);
+                    vk.fns.dispatch_indirect(cmd, &info);
                     marks::end(cmd, mark);
                     info.range.address += stride;
                 }

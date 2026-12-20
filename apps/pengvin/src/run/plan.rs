@@ -215,13 +215,7 @@ pub fn sudo(args: &[&str]) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn available_ram_mib() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))
-        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
-        .unwrap_or(0)
-        / 1024
+    pengvin_linux::sys::memory_status().map_or(0, |(_, avail)| avail >> 20)
 }
 
 /// The memory a step may use out of `available`, keeping `reserve` free; never under 2 GiB.

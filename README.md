@@ -16,7 +16,7 @@
 ## Download & Run (No Build Needed)
 
 1. Go to [**Releases**](https://github.com/saadabdullah07bd/PengVln-Windows/releases).
-2. Download **`PengVIn-Windows-v0.4.0-x64.zip`** (or **`PengVIn-Windows.exe`** directly).
+2. Download **`PengVIn-Windows-v0.5.0-x64.zip`** (or **`PengVIn-Windows.exe`** directly).
 3. Extract (if using the `.zip`) and **double-click `PengVIn-Windows.exe`** to open the launcher (no console window, no runtime dependencies).
 
 > **Tip:** You can also run CLI commands from PowerShell/Terminal:
@@ -40,6 +40,12 @@
   - Embedded multi-resolution Windows `.ico` resource, `"PengVIn - Windows"` window title, and DWM light/dark title bar synchronization (`DwmSetWindowAttribute` matching Windows appearance / Light theme by default).
   - Clean streamlined Windows launcher UI: `Settings`, `PengVIn`, `Mods` tabs, `"Default"` profile capitalization, working `explorer.exe` folder opening under **Files**, real EDID/DisplayConfig monitor names (`QueryDisplayConfig` / `EnumDisplayDevicesW`), and expanded **Quick settings** (`Output display`, `Skip intro`, `Resolution`, `Fullscreen`, `FSR`, `Frame generation`).
   - Windows-native `wait::supported()` + `Condvar`/`WaitOnAddress` multi-word `futex::wait_any` emulation and `net::isolate_loopback_only()` compatibility for shader compilation & execution.
+- **Windows Memory, Sparse Arena & Stock Vulkan Support (`v0.5.0-windows`)**:
+  - **Stock Windows Vulkan Driver Fallback**: Added sparse buffer VA lookup (`arena_buffer_at`), 128 GiB sparse arena span probing (`probe_sparse_buffer_span`), and Windows-safe readback/value-write fallbacks so PengVIn runs on stock Windows AMD/NVIDIA/Intel Vulkan drivers without requiring `VK_KHR_device_address_commands` or patched Linux Mesa drivers.
+  - **Native Win32 Display Server & Vulkan Swapchain**: Implemented `DisplayServer::Win32` (`pengvin-win32`) with a dedicated Win32 message loop, Per-Monitor DPI v2, raw mouse input, cursor confinement, `Alt+Enter` fullscreen toggle, and `VK_KHR_win32_surface` swapchain presentation (`pengvin-vk`).
+  - **Win32 VirtualAlloc2 Placeholders & Memory Stores**: Replaced POSIX `mmap`/`memfd` assumptions in `pengvin-linux` with `VirtualAlloc2` (`MEM_RESERVE_PLACEHOLDER`), `MapViewOfFile3`, `CreateFileMappingW` >2 GiB stores, and per-region `VirtualProtect`/`VirtualAlloc` handling.
+  - **Win32 TLS & PE Execution**: Preserved Windows' `gs:[0x58]` TLS pointer (`ntdll!LdrpHandleTlsData`), allocated a dedicated `TlsAlloc()` TEB slot for the title's TLS array, and relocated PE static TLS instructions across loaded modules and runtime DLLs (including `amd_fidelityfx_*.dll`), enabling live game boot, WASAPI spatial audio, and Win32 Swapchain presentation.
+  - **Bounded Windows Shader Compilation**: Added native Windows memory telemetry (`GlobalMemoryStatusEx` / `K32GetProcessMemoryInfo`), `RtlGenRandom`, directory lease locking, and bounded pipeline compilation for stock AMD proprietary Vulkan drivers.
 - **Upstream Linux Preserved**: Linux-only subsystems (eBPF probes, Wayland isolation, Landlock/seccomp, PipeWire/ALSA, Mesa RADV source builds, and Linux `.so` mods) remain intact behind `#[cfg(unix)]` / `#[cfg(target_os = "linux")]`.
 
 ---
