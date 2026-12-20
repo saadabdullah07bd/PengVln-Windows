@@ -399,13 +399,16 @@ impl Plan {
         for step in crate::setup::pending(settings) {
             notes.push(Note::Graphics(step, format!("{} will be installed before launch", step.title())));
         }
-        if settings.display.hud && !super::driver::mangohud_layer() {
-            notes.push(Note::Hud);
-        }
-        let user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|addr| !addr.is_empty())
-            || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
-        if !user_bus || !on_path("systemd-run") {
-            notes.push(Note::Memory);
+        #[cfg(unix)]
+        {
+            if settings.display.hud && !super::driver::mangohud_layer() {
+                notes.push(Note::Hud);
+            }
+            let user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|addr| !addr.is_empty())
+                || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
+            if !user_bus || !on_path("systemd-run") {
+                notes.push(Note::Memory);
+            }
         }
         if let Some(bus) = bus
             && bus.rebar() == Some(false)

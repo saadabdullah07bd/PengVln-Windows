@@ -246,6 +246,8 @@ struct Held {
 
 pub struct Table {
     holds: Vec<Range<usize>>,
+    #[cfg(windows)]
+    requested_holds: Vec<Range<usize>>,
     reservations: BTreeMap<usize, Held>,
     runs: BTreeMap<usize, Run>,
     stores: Vec<Option<stores::Stored>>,
@@ -477,6 +479,8 @@ impl Table {
     const fn new() -> Table {
         Table {
             holds: Vec::new(),
+            #[cfg(windows)]
+            requested_holds: Vec::new(),
             reservations: BTreeMap::new(),
             runs: BTreeMap::new(),
             stores: Vec::new(),
@@ -515,62 +519,156 @@ impl Table {
         if lo >= hi || !lo.is_multiple_of(PAGE) || !hi.is_multiple_of(PAGE) {
             return Err(format!("[{lo:#x}, {hi:#x}) is not a range of whole pages"));
         }
-        if self.holds.contains(&space) {
-            return Ok(());
-        }
-        if let Some(other) = self.holds.iter().find(|h| h.start < hi && lo < h.end) {
-            return Err(format!(
-                "[{lo:#x}, {hi:#x}) overlaps [{:#x}, {:#x}), held before",
-                other.start, other.end
-            ));
-        }
-        let ours: Vec<(usize, usize)> = self
-            .reservations
-            .range(..hi)
-            .map(|(&start, held)| (start, held.end))
-            .filter(|&(_, end)| end > lo)
-            .collect();
-        if let Some((start, end)) = ours.iter().find(|&&(s, e)| s < lo || e > hi) {
-            return Err(format!(
-                "our reservation [{start:#x}, {end:#x}) runs over the edge of [{lo:#x}, {hi:#x})"
-            ));
-        }
-        let others = |why: &str| -> String {
-            let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-            format!(
-                "[{lo:#x}, {hi:#x}) {why}; mapped there, not ours:\n{}",
-                foreign(&text, &space, &ours).join("\n")
-            )
-        };
-        let text = std::fs::read_to_string("/proc/self/maps")
-            .map_err(|e| format!("no /proc/self/maps to check [{lo:#x}, {hi:#x}) against: {e}"))?;
-        if !foreign(&text, &space, &ours).is_empty() {
-            return Err(others("is partly mapped already"));
-        }
-        let mut made: Vec<(usize, usize)> = Vec::new();
-        let mut at = lo;
-        for (start, end) in ours.iter().copied().chain([(hi, hi)]) {
-            if start > at {
-                let got = hold_at(at, start - at, MAP_FIXED_NOREPLACE);
-                if got != at {
-                    let error = std::io::Error::last_os_error();
-                    if got != 0 {
-                        munmap(got, start - at);
-                    }
-                    for &(a, b) in &made {
-                        munmap(a, b - a);
-                    }
-                    return Err(others(&format!(
-                        "could not be held at {at:#x}+{:#x} ({error})",
-                        start - at
-                    )));
-                }
-                made.push((at, start));
+        #[cfg(unix)]
+        {
+            if self.holds.contains(&space) {
+                return Ok(());
             }
-            at = end;
+            if let Some(other) = self.holds.iter().find(|h| h.start < hi && lo < h.end) {
+                return Err(format!(
+                    "[{lo:#x}, {hi:#x}) overlaps [{:#x}, {:#x}), held before",
+                    other.start, other.end
+                ));
+            }
+            let ours: Vec<(usize, usize)> = self
+                .reservations
+                .range(..hi)
+                .map(|(&start, held)| (start, held.end))
+                .filter(|&(_, end)| end > lo)
+                .collect();
+            if let Some((start, end)) = ours.iter().find(|&&(s, e)| s < lo || e > hi) {
+                return Err(format!(
+                    "our reservation [{start:#x}, {end:#x}) runs over the edge of [{lo:#x}, {hi:#x})"
+                ));
+            }
+            let others = |why: &str| -> String {
+                let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+                format!(
+                    "[{lo:#x}, {hi:#x}) {why}; mapped there, not ours:\n{}",
+                    foreign(&text, &space, &ours).join("\n")
+                )
+            };
+            let text = std::fs::read_to_string("/proc/self/maps")
+                .map_err(|e| format!("no /proc/self/maps to check [{lo:#x}, {hi:#x}) against: {e}"))?;
+            if !foreign(&text, &space, &ours).is_empty() {
+                return Err(others("is partly mapped already"));
+            }
+            let mut made: Vec<(usize, usize)> = Vec::new();
+            let mut at = lo;
+            for (start, end) in ours.iter().copied().chain([(hi, hi)]) {
+                if start > at {
+                    let got = hold_at(at, start - at, MAP_FIXED_NOREPLACE);
+                    if got != at {
+                        let error = std::io::Error::last_os_error();
+                        if got != 0 {
+                            munmap(got, start - at);
+                        }
+                        for &(a, b) in &made {
+                            munmap(a, b - a);
+                        }
+                        return Err(others(&format!(
+                            "could not be held at {at:#x}+{:#x} ({error})",
+                            start - at
+                        )));
+                    }
+                    made.push((at, start));
+                }
+                at = end;
+            }
+            self.holds.push(space);
+            Ok(())
         }
-        self.holds.push(space);
-        Ok(())
+        #[cfg(windows)]
+        {
+            if self.requested_holds.contains(&space) || self.holds.contains(&space) {
+                return Ok(());
+            }
+            if let Some(other) = self
+                .requested_holds
+                .iter()
+                .chain(self.holds.iter())
+                .find(|h| h.start < hi && lo < h.end)
+            {
+                return Err(format!(
+                    "[{lo:#x}, {hi:#x}) overlaps [{:#x}, {:#x}), held before",
+                    other.start, other.end
+                ));
+            }
+            let ours: Vec<(usize, usize)> = self
+                .reservations
+                .range(..hi)
+                .map(|(&start, held)| (start, held.end))
+                .filter(|&(_, end)| end > lo)
+                .collect();
+            if let Some((start, end)) = ours.iter().find(|&&(s, e)| s < lo || e > hi) {
+                return Err(format!(
+                    "our reservation [{start:#x}, {end:#x}) runs over the edge of [{lo:#x}, {hi:#x})"
+                ));
+            }
+            let system_maps = mapped().ok_or_else(|| {
+                format!("VirtualQuery failed while checking [{lo:#x}, {hi:#x})")
+            })?;
+            // Align any existing OS mappings (such as KUSER_SHARED_DATA at 0x7FFE0000) to Windows'
+            // 64 KiB allocation granularity so we reserve every free gap inside `space`.
+            let mut occupied: Vec<(usize, usize)> = ours.clone();
+            for (s, e) in system_maps {
+                if e <= lo || s >= hi {
+                    continue;
+                }
+                let mut cur = s.max(lo);
+                let lim = e.min(hi);
+                for &(os, oe) in &ours {
+                    if oe <= cur {
+                        continue;
+                    }
+                    if os >= lim {
+                        break;
+                    }
+                    if os > cur {
+                        occupied.push((cur & !0xFFFF, (os + 0xFFFF) & !0xFFFF));
+                    }
+                    cur = cur.max(oe);
+                }
+                if cur < lim {
+                    occupied.push((cur & !0xFFFF, (lim + 0xFFFF) & !0xFFFF));
+                }
+            }
+            occupied.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (s, e) in occupied {
+                match merged.last_mut() {
+                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                    _ => merged.push((s, e)),
+                }
+            }
+
+            let mut made: Vec<Range<usize>> = Vec::new();
+            let mut at = lo.next_multiple_of(65536);
+            for (os, oe) in merged.into_iter().chain([(hi, hi)]) {
+                let stop = os.min(hi) & !0xFFFF;
+                if stop > at {
+                    let got = hold_at(at, stop - at, MAP_FIXED_NOREPLACE);
+                    if got != at {
+                        let error = std::io::Error::last_os_error();
+                        if got != 0 {
+                            munmap(got, stop - at);
+                        }
+                        for r in &made {
+                            munmap(r.start, r.end - r.start);
+                        }
+                        return Err(format!(
+                            "[{lo:#x}, {hi:#x}) could not be held at {at:#x}+{:#x} ({error})",
+                            stop - at
+                        ));
+                    }
+                    made.push(at..stop);
+                }
+                at = at.max((oe + 0xFFFF) & !0xFFFF);
+            }
+            self.holds.extend(made);
+            self.requested_holds.push(space);
+            Ok(())
+        }
     }
 
     pub fn reserve(

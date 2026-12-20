@@ -62,7 +62,21 @@ impl Step {
         }
     }
 
+    pub fn supported_on_host(self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(windows)]
+        {
+            matches!(self, Self::Fsr4 | Self::Xess | Self::Xefg | Self::ApexNr)
+        }
+    }
+
     fn wanted(self, settings: &Settings) -> bool {
+        if !self.supported_on_host() {
+            return false;
+        }
         let display = &settings.display;
         let upscaler = display.upscaler;
         match self {
@@ -126,6 +140,7 @@ fn expanded(settings: &Settings, steps: &[Step]) -> Vec<Step> {
         || (steps.contains(&Step::Xess) && (settings.title.menu || settings.display.frame_generation == FrameGeneration::Fsr));
     Step::ALL
         .into_iter()
+        .filter(|s| s.supported_on_host())
         // The shim is built from AMD's frame generation DLL, which the FSR step fetches.
         .filter(|s| steps.contains(s) || (*s == Step::Fsr4 && (fsr || steps.contains(&Step::FsrMfg))))
         .collect()
@@ -204,6 +219,7 @@ fn used(settings: &Settings, driver: &Driver) -> Vec<Step> {
     let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
     Step::ALL
         .into_iter()
+        .filter(|s| s.supported_on_host())
         .filter(|s| {
             s.wanted(settings)
                 || match s {
@@ -230,6 +246,10 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
     let chosen = format!("{}: {}", pengvin_core::config::name(&driver.family), driver.reason);
     if steps.is_empty() {
         println!("nothing to set up for the driver chosen ({chosen})");
+        return Ok(());
+    }
+    if expanded(settings, &steps).is_empty() {
+        println!("not used on Windows (uses native GPU Vulkan driver / Windows DLLs)");
         return Ok(());
     }
     if args.dry_run {

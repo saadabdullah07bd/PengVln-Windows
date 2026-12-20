@@ -113,3 +113,29 @@ fn thread_affinity_roundtrip_updates_windows_mask() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn hold_title_address_space_succeeds_and_is_idempotent() {
+    mem::hold(mem::SPACE).unwrap();
+    // Second hold (as called by `pengvin-vk::um`) must succeed cleanly.
+    mem::hold(mem::SPACE).unwrap();
+    // Verify title reservations work inside held SPACE, both below 4 GiB and around 5 GiB.
+    let low = mem::reserve(
+        Place::Within {
+            lowest: mem::SPACE.start,
+            highest: 1 << 32,
+        },
+        PAGE,
+        65536,
+        Owner::Title,
+    )
+    .unwrap();
+    assert!(low >= mem::SPACE.start && low + PAGE <= (1 << 32));
+    mem::release(low).unwrap();
+
+    let high = mem::reserve(Place::At(0x1_4000_0000), PAGE, 65536, Owner::Title).unwrap();
+    mem::commit(high, PAGE, Access::ReadWrite).unwrap();
+    // SAFETY: `high` is freshly committed RW memory.
+    unsafe { *(high as *mut u64) = 0xCAFE_F00D_1234_5678 };
+    mem::release(high).unwrap();
+}

@@ -579,7 +579,10 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
 /// The Vulkan driver row. NVIDIA runs, but far from playable, so it is a warning rather than a tick.
 fn driver(family: settings::Family) -> (&'static str, Mark) {
     match family {
+        #[cfg(unix)]
         settings::Family::Radv => ("RADV", Mark::Ok),
+        #[cfg(windows)]
+        settings::Family::Radv => ("Native Vulkan", Mark::Ok),
         settings::Family::Nvidia => ("NVIDIA: not playable yet, with very low frame rates and visual errors.", Mark::Note),
     }
 }

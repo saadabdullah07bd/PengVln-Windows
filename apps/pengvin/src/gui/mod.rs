@@ -543,6 +543,7 @@ impl App {
         let steps = loaded
             .components
             .iter()
+            .filter(|status| status.step.supported_on_host())
             .map(|status| {
                 let mut step = view::step(status);
                 if state.activity == Activity::SettingUp(status.step) {
