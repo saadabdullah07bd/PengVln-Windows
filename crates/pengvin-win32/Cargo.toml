@@ -1,0 +1,35 @@
+[package]
+name = "pengvin-win32"
+description = "Native Linux stand-ins for the Windows host DLLs a title's imports pass through to."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+pengvin-probe.workspace = true
+libc.workspace = true
+tracing.workspace = true
+pengvin-core.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+pengvin-linux.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+] }
+
+[lints]
+workspace = true
