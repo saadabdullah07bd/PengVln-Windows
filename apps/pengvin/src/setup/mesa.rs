@@ -420,6 +420,12 @@ impl Mesa {
     }
 
     pub fn plan(&self) -> Result<String, Failure> {
+        #[cfg(windows)]
+        {
+            return Ok("not used on Windows (uses native GPU Vulkan driver)".into());
+        }
+        #[cfg(unix)]
+        {
         let source = self.source()?;
         let built = self.built();
         let current = |tree: &str| built.as_ref().is_some_and(|built| built.of(tree));
@@ -440,9 +446,19 @@ impl Mesa {
             Some(missing) => format!("{text}\n{missing}"),
             None => text,
         })
+        }
     }
 
     pub fn run(&self, reporter: &Reporter) -> Result<(), Failure> {
+        #[cfg(windows)]
+        {
+            let _ = reporter;
+            return Err(Failure::Config(
+                "Patched RADV is a Linux Mesa driver; Windows uses your GPU's native Vulkan driver.".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
         tool::require("mesa", &GIT)?;
         let source = self.source()?;
         let built = self.built();
@@ -479,6 +495,7 @@ impl Mesa {
         self.record(&tree, patched)?;
         reporter.note(&format!("mesa: installed in {to}"));
         Ok(())
+        }
     }
 }
 

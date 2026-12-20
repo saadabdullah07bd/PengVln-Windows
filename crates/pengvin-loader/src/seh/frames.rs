@@ -402,19 +402,25 @@ frames_asm!(
     fault = sym super::fault::dispatch_fault,
 );
 
-unsafe extern "C" {
+unsafe extern "win64" {
     fn pengvin_seh_capture_context();
+}
+
+unsafe extern "sysv64" {
     fn pengvin_seh_restore(context: *const Context) -> !;
     fn pengvin_seh_restore_xstate(context: *const Context, state: *const u8, xsave: u32) -> !;
+    fn pengvin_seh_call_exception(call: *const Call) -> u64;
+    fn pengvin_seh_call_unwind(call: *const Call) -> u64;
+    fn pengvin_seh_call_frame(call: *const Call) -> u64;
+    pub(crate) fn pengvin_seh_fault_entry();
+}
+
+unsafe extern "C" {
     fn pengvin_seh_raise_exception();
     fn pengvin_seh_rtl_raise_exception();
     fn pengvin_seh_rtl_unwind_ex();
     fn pengvin_seh_rtl_unwind();
     fn pengvin_seh_back_trace();
-    fn pengvin_seh_call_exception(call: *const Call) -> u64;
-    fn pengvin_seh_call_unwind(call: *const Call) -> u64;
-    fn pengvin_seh_call_frame(call: *const Call) -> u64;
-    pub(crate) fn pengvin_seh_fault_entry();
     static pengvin_seh_functions: [RuntimeFunction; 3];
     static pengvin_seh_base: u8;
 }
@@ -483,7 +489,7 @@ unsafe extern "win64" fn rtl_restore_context(context: *mut Context, record: *mut
 
 pub(crate) fn export(function: &str) -> Option<*const c_void> {
     let entry: unsafe extern "C" fn() = match function {
-        "RtlCaptureContext" => pengvin_seh_capture_context,
+        "RtlCaptureContext" => return Some(pengvin_seh_capture_context as *const c_void),
         "RaiseException" => pengvin_seh_raise_exception,
         "RtlRaiseException" => pengvin_seh_rtl_raise_exception,
         "RtlUnwindEx" => pengvin_seh_rtl_unwind_ex,

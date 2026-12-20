@@ -159,10 +159,19 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
         None => None,
     };
     let names = what.join(", ");
-    let install = command.as_deref().map_or_else(
-        || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {debian}"),
-        str::to_owned,
+    #[cfg(unix)]
+    let (install, command) = (
+        command.as_deref().map_or_else(
+            || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {debian}"),
+            str::to_owned,
+        ),
+        command,
     );
+    #[cfg(not(unix))]
+    let (install, command) = {
+        let _ = (arch, fedora, debian, command);
+        (String::from("Install these tools on Windows and make sure they are in PATH."), None)
+    };
     Some(MissingPackages {
         message: format!("install first: {names}\n  {install}"),
         names,

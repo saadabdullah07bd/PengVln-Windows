@@ -78,14 +78,37 @@ pub mod drm {
 }
 
 pub mod fault {
+    use std::cell::Cell;
     use std::ffi::c_int;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 
-    pub const SIGNALS: [c_int; 0] = [];
+    pub use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ExceptionPointers {
+        ExceptionRecord: *mut EXCEPTION_RECORD,
+        ContextRecord: *mut CONTEXT,
+    }
+
+    unsafe extern "system" {
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    pub const SIGSEGV: c_int = 11;
+    pub const SIGBUS: c_int = 7;
+    pub const SIGILL: c_int = 4;
+    pub const SIGFPE: c_int = 8;
+    pub const SIGTRAP: c_int = 5;
+    pub const SIGNALS: [c_int; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP];
     pub const ALTERNATE_STACK: usize = 64 * 1024;
 
-    pub fn collect_signal() -> c_int {
-        0
-    }
+    const PLACES: usize = 7;
+    const REGIONS: usize = 16;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(usize)]
@@ -99,14 +122,138 @@ pub mod fault {
         Crash = 6,
     }
 
-    pub type Consumer = unsafe fn(sig: c_int, info: &(), uc: &mut ()) -> bool;
+    pub type Consumer = unsafe fn(sig: c_int, info: &EXCEPTION_RECORD, uc: &mut CONTEXT) -> bool;
 
-    pub fn register(_place: Order, _signals: &[c_int], _consumer: Consumer) -> Result<(), String> {
+    static CONSUMERS: [AtomicPtr<()>; PLACES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; PLACES];
+    static ASKED: [AtomicI32; PLACES] = [const { AtomicI32::new(0) }; PLACES];
+    static REGION_TABLE: [[AtomicUsize; 3]; REGIONS] =
+        [const { [const { AtomicUsize::new(0) }; 3] }; REGIONS];
+    static GUARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+
+    thread_local! {
+        static OWN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+        static TOOK: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+        static TRAPS: Cell<u64> = const { Cell::new(0) };
+        static COLLECTING: Cell<c_int> = const { Cell::new(0) };
+    }
+
+    fn signal_bit(sig: c_int) -> i32 {
+        match sig {
+            SIGSEGV => 1 << 0,
+            SIGBUS => 1 << 1,
+            SIGILL => 1 << 2,
+            SIGFPE => 1 << 3,
+            SIGTRAP => 1 << 4,
+            _ => 0,
+        }
+    }
+
+    fn bits(signals: &[c_int]) -> i32 {
+        signals.iter().fold(0, |mask, &s| mask | signal_bit(s))
+    }
+
+    fn exception_to_signal(code: u32) -> Option<c_int> {
+        match code {
+            0xC000_0005 | 0xC000_0006 => Some(SIGSEGV), // ACCESS_VIOLATION | IN_PAGE_ERROR
+            0x8000_0002 => Some(SIGBUS),                // DATATYPE_MISALIGNMENT
+            0xC000_001D | 0xC000_0096 => Some(SIGILL),  // ILLEGAL_INSTRUCTION | PRIV_INSTRUCTION
+            0xC000_0094 | 0xC000_0095 | 0xC000_008D..=0xC000_0093 | 0xC000_02B4 | 0xC000_02B5 => {
+                Some(SIGFPE)
+            }
+            0x8000_0003 | 0x8000_0004 => Some(SIGTRAP), // BREAKPOINT | SINGLE_STEP
+            _ => None,
+        }
+    }
+
+    unsafe fn guarded_hit(sig: c_int, _info: &EXCEPTION_RECORD, uc: &mut CONTEXT) -> bool {
+        let rip = uc.Rip as usize;
+        let own = OWN.with(Cell::get);
+        if own[0] != 0 && rip >= own[0] && rip < own[1] {
+            TOOK.with(|t| t.set(own));
+            TRAPS.with(|n| n.set(n.get().saturating_add(1)));
+            uc.Rip = own[2] as u64;
+            uc.Rax = sig as u64;
+            return true;
+        }
+        for slot in &REGION_TABLE {
+            let start = slot[0].load(Ordering::Acquire);
+            if start == 0 {
+                continue;
+            }
+            let end = slot[1].load(Ordering::Acquire);
+            let exit = slot[2].load(Ordering::Acquire);
+            if rip >= start && rip < end {
+                TOOK.with(|t| t.set([start, end, exit]));
+                TRAPS.with(|n| n.set(n.get().saturating_add(1)));
+                uc.Rip = exit as u64;
+                uc.Rax = sig as u64;
+                return true;
+            }
+        }
+        false
+    }
+
+    unsafe extern "system" fn veh_dispatch(ptrs: *mut ExceptionPointers) -> i32 {
+        const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+        const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+        if ptrs.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY: Windows VEH passes valid `EXCEPTION_POINTERS` with non-null record & context.
+        let (record, ctx) = unsafe {
+            let p = &*ptrs;
+            if p.ExceptionRecord.is_null() || p.ContextRecord.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            (&*p.ExceptionRecord, &mut *p.ContextRecord)
+        };
+        let Some(sig) = exception_to_signal(record.ExceptionCode as u32) else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        COLLECTING.with(|c| c.set(sig));
+        if unsafe { guarded_hit(sig, record, ctx) } {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        let bit = signal_bit(sig);
+        for place in 0..PLACES {
+            let ptr = CONSUMERS[place].load(Ordering::Acquire);
+            if ptr.is_null() || (ASKED[place].load(Ordering::Acquire) & bit) == 0 {
+                continue;
+            }
+            // SAFETY: `register` stores only valid `Consumer` function pointers.
+            let consumer: Consumer = unsafe { std::mem::transmute(ptr) };
+            if unsafe { consumer(sig, record, ctx) } {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn collect_signal() -> c_int {
+        COLLECTING.with(Cell::get)
+    }
+
+    pub fn register(place: Order, signals: &[c_int], consumer: Consumer) -> Result<(), String> {
+        install()?;
+        let slot = place as usize;
+        ASKED[slot].store(bits(signals), Ordering::Release);
+        CONSUMERS[slot].store(consumer as *mut (), Ordering::Release);
         Ok(())
     }
 
     pub fn install() -> Result<(), String> {
-        Ok(())
+        INSTALLED
+            .get_or_init(|| {
+                // SAFETY: `veh_dispatch` matches `PVECTORED_EXCEPTION_HANDLER` and lives for `'static`.
+                let handle = unsafe { AddVectoredExceptionHandler(1, Some(veh_dispatch)) };
+                if handle.is_null() {
+                    Err("AddVectoredExceptionHandler failed".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .clone()
     }
 
     pub fn alternate_stack() -> Result<(), String> {
@@ -114,18 +261,44 @@ pub mod fault {
     }
 
     pub fn guard_thread(region: [usize; 3]) -> Result<[usize; 3], String> {
-        Ok(region)
+        install()?;
+        Ok(OWN.replace(region))
     }
 
     pub fn took() -> [usize; 3] {
-        [0, 0, 0]
+        TOOK.replace([0; 3])
     }
 
     pub fn traps() -> u64 {
-        0
+        TRAPS.replace(0)
     }
 
-    pub fn guard(_start: usize, _end: usize, _exit: usize) -> Result<(), String> {
+    pub fn guard(start: usize, end: usize, exit: usize) -> Result<(), String> {
+        install()?;
+        let _held = GUARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in &REGION_TABLE {
+            let s = slot[0].load(Ordering::Acquire);
+            if s == start {
+                let e = slot[1].load(Ordering::Acquire);
+                let x = slot[2].load(Ordering::Acquire);
+                return if e == end && x == exit {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "guarded region {start:#x} is held with another end or exit"
+                    ))
+                };
+            }
+        }
+        let Some(slot) = REGION_TABLE
+            .iter()
+            .find(|slot| slot[0].load(Ordering::Acquire) == 0)
+        else {
+            return Err("guarded region table is full".into());
+        };
+        slot[2].store(exit, Ordering::Release);
+        slot[1].store(end, Ordering::Release);
+        slot[0].store(start, Ordering::Release);
         Ok(())
     }
 
@@ -420,25 +593,172 @@ pub mod thread_collect {
 }
 
 pub mod input_win {
-    use crate::input::ControllerState;
-    use std::path::Path;
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
 
-    pub struct Controllers;
+    use crate::input::{
+        A, B, ControllerState, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT, RIGHT_SHOULDER,
+        RIGHT_STICK, UP, VIEW, X, Y,
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    #[allow(non_snake_case)]
+    struct XInputGamepad {
+        wButtons: u16,
+        bLeftTrigger: u8,
+        bRightTrigger: u8,
+        sThumbLX: i16,
+        sThumbLY: i16,
+        sThumbRX: i16,
+        sThumbRY: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    #[allow(non_snake_case)]
+    struct XInputState {
+        dwPacketNumber: u32,
+        Gamepad: XInputGamepad,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    #[allow(non_snake_case)]
+    struct XInputVibration {
+        wLeftMotorSpeed: u16,
+        wRightMotorSpeed: u16,
+    }
+
+    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+    type XInputSetStateFn = unsafe extern "system" fn(u32, *const XInputVibration) -> u32;
+
+    struct XInputApi {
+        get_state: XInputGetStateFn,
+        set_state: Option<XInputSetStateFn>,
+    }
+
+    // SAFETY: function pointers from process-global `xinput1_4.dll` / `xinput9_1_0.dll`.
+    unsafe impl Send for XInputApi {}
+    unsafe impl Sync for XInputApi {}
+
+    fn xinput_api() -> Option<&'static XInputApi> {
+        static API: OnceLock<Option<XInputApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            unsafe extern "system" {
+                fn LoadLibraryA(name: *const u8) -> *mut c_void;
+                fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+            }
+            for dll in [c"xinput1_4.dll", c"xinput1_3.dll", c"xinput9_1_0.dll"] {
+                let module = unsafe { LoadLibraryA(dll.as_ptr().cast()) };
+                if module.is_null() {
+                    continue;
+                }
+                let get = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast()) };
+                if get.is_null() {
+                    continue;
+                }
+                let set = unsafe { GetProcAddress(module, c"XInputSetState".as_ptr().cast()) };
+                return Some(XInputApi {
+                    get_state: unsafe { std::mem::transmute(get) },
+                    set_state: (!set.is_null()).then(|| unsafe { std::mem::transmute(set) }),
+                });
+            }
+            None
+        })
+        .as_ref()
+    }
+
+    fn normalize_axis(value: i16) -> f32 {
+        if value >= 0 {
+            f32::from(value) / 32767.0
+        } else {
+            f32::from(value) / 32768.0
+        }
+    }
+
+    fn normalize_state(pad: XInputGamepad) -> ControllerState {
+        let mut buttons = 0u32;
+        for (xi_bit, our_bit) in [
+            (0x0001u16, UP),
+            (0x0002, DOWN),
+            (0x0004, LEFT),
+            (0x0008, RIGHT),
+            (0x0010, MENU),
+            (0x0020, VIEW),
+            (0x0040, LEFT_STICK),
+            (0x0080, RIGHT_STICK),
+            (0x0100, LEFT_SHOULDER),
+            (0x0200, RIGHT_SHOULDER),
+            (0x1000, A),
+            (0x2000, B),
+            (0x4000, X),
+            (0x8000, Y),
+        ] {
+            if pad.wButtons & xi_bit != 0 {
+                buttons |= our_bit;
+            }
+        }
+        ControllerState {
+            buttons,
+            left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
+            right_trigger: f32::from(pad.bRightTrigger) / 255.0,
+            left_x: normalize_axis(pad.sThumbLX),
+            left_y: normalize_axis(pad.sThumbLY),
+            right_x: normalize_axis(pad.sThumbRX),
+            right_y: normalize_axis(pad.sThumbRY),
+        }
+    }
+
+    pub struct Controllers {
+        connected_mask: u8,
+    }
 
     impl Controllers {
         pub fn new() -> Self {
-            Self
+            Self { connected_mask: 0 }
         }
 
         pub fn poll(&mut self) -> ControllerState {
-            ControllerState::default()
+            self.connected(true)
+                .into_iter()
+                .next()
+                .map_or_else(ControllerState::default, |(_, state)| state)
         }
 
         pub fn connected(&mut self, _active: bool) -> Vec<(u64, ControllerState)> {
-            Vec::new()
+            let Some(api) = xinput_api() else {
+                self.connected_mask = 0;
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let mut mask = 0u8;
+            for slot in 0..4u32 {
+                let mut raw = XInputState::default();
+                if unsafe { (api.get_state)(slot, &mut raw) } == 0 {
+                    mask |= 1 << slot;
+                    out.push((u64::from(slot) + 1, normalize_state(raw.Gamepad)));
+                }
+            }
+            self.connected_mask = mask;
+            out
         }
 
-        pub fn rumble(&mut self, _id: u64, _low: u16, _high: u16) {}
+        pub fn rumble(&mut self, id: u64, low: u16, high: u16) {
+            let Some(slot) = id.checked_sub(1).filter(|&s| s < 4) else {
+                return;
+            };
+            let Some(api) = xinput_api() else {
+                return;
+            };
+            if let Some(set_state) = api.set_state {
+                let vibration = XInputVibration {
+                    wLeftMotorSpeed: low,
+                    wRightMotorSpeed: high,
+                };
+                unsafe { set_state(slot as u32, &vibration) };
+            }
+        }
 
         pub fn is_sony(&self, _id: u64) -> bool {
             false
@@ -448,8 +768,11 @@ pub mod input_win {
             false
         }
 
-        pub fn is_readable(&self, _id: u64) -> bool {
-            false
+        pub fn is_readable(&self, id: u64) -> bool {
+            let Some(slot) = id.checked_sub(1).filter(|&s| s < 4) else {
+                return false;
+            };
+            (self.connected_mask & (1 << slot)) != 0
         }
 
         pub fn create_pressed(&mut self, _ids: &[Option<u64>; 4]) -> [bool; 4] {
@@ -540,7 +863,7 @@ pub mod input_win {
 
         impl Found {
             pub fn is_usb(&self) -> bool {
-                false
+                true
             }
 
             pub fn has_hid_rumble(&self) -> bool {
@@ -549,7 +872,26 @@ pub mod input_win {
         }
 
         pub fn scan(_dev: &Path, _sys: &Path) -> Vec<Found> {
-            Vec::new()
+            let Some(api) = super::xinput_api() else {
+                return Vec::new();
+            };
+            let mut found = Vec::new();
+            for slot in 0..4u32 {
+                let mut raw = super::XInputState::default();
+                if unsafe { (api.get_state)(slot, &mut raw) } == 0 {
+                    found.push(Found {
+                        path: PathBuf::from(format!("xinput:{slot}")),
+                        event: PathBuf::from(format!("xinput:{slot}")),
+                        name: format!("XInput Controller #{}", slot + 1),
+                        kind: Kind::Xbox,
+                        bus: 0x0003,
+                        rumble: api.set_state.is_some(),
+                        keyboard_joystick: false,
+                        hidraw: None,
+                    });
+                }
+            }
+            found
         }
 
         pub fn access_problem(_found: &Found) -> Option<String> {

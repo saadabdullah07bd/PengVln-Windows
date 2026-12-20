@@ -29,10 +29,14 @@
 ## What Changed in This Windows Port
 
 - **Full `x86_64-pc-windows-msvc` Compilation**: All 20 core crates and applications (`pengvin`, `pengvin-gui`, `pengvin-hle`, `pengvin-gpu`, `pengvin-vk`, `pengvin-loader`, `pengvin-win32`, `pengvin-linux`, `pengvin-experiments`, `pengvin-profile`, `pengvin-kernel`, etc.) compile and link natively on Windows.
-- **Native Windows APIs**: Replaced Linux-only syscalls and runtime calls with native Windows equivalents (`QueryPerformanceCounter`, `WaitOnAddress`, `VirtualAlloc`/`VirtualProtect`/`VirtualQuery`, `ReadProcessMemory`/`WriteProcessMemory`, `GetThreadTimes`, `BCryptGenRandom`, `Winsock2`, `LoadLibraryA`/`GetProcAddress` for Vulkan/DLSS, and UCRT `stdio`/`time`).
-- **COFF/Win64 Assembly**: Updated `global_asm!` trampolines and hooks in `pengvin-win32`, `pengvin-loader`, and `pengvin` to support Windows COFF/PE and Win64 ABI alongside upstream Unix SysV/ELF.
+- **Native Windows Subsystems**:
+  - **Paths & Storage**: Config, cache, state, and downloaded dependencies resolve to native `%APPDATA%\PengVIn` and `%LOCALAPPDATA%\PengVIn`, with Win32 host-drive pass-through (`C:\`, `D:\`, ...) alongside virtual drive mounts.
+  - **GPU Detection & Vulkan Setup**: Uses `dxgi.dll` hardware adapter enumeration (`CreateDXGIFactory1` / `EnumAdapters1`) and Windows' native `vulkan-1.dll` (skipping Linux-only Mesa RADV builds), while `pengvin setup` downloads AMD FSR (`fsr4`), Intel XeSS (`xess`), XeFG (`xefg`), and Apex NR (`apex-nr`) natively via built-in `curl.exe` and `tar.exe`.
+  - **Audio & Input**: Native WASAPI COM playback backend (`MMDeviceEnumerator` / `IAudioClient` / `IAudioRenderClient`) and native XInput controller polling + rumble (`xinput1_4.dll` / `xinput1_3.dll` / `xinput9_1_0.dll`).
+  - **Fault Handling, SEH, Instruction Emulation & Memory**: Windows Vectored Exception Handling (`AddVectoredExceptionHandler`) routing `ModGuard`, `Title` SEH (`dispatch_fault` / `try_recover_guarded_win`), console instruction emulation (`clzero`, `clwb`, `monitorx`, `mwaitx`, `rdpru`, `rdpid`, `extrq`, `insertq`), and `VirtualProtect`-based write-watch dirty-page tracking (`Order::Dirty`), plus 64 KiB-aligned virtual memory reservations (`VirtualAlloc`/`VirtualQuery`), `CreateFileMappingW`-backed RAM stores, and Win32 thread affinity (`SetThreadAffinityMask` / `NtQueryInformationThread`).
+- **COFF/Win64 Assembly**: Updated `global_asm!` trampolines, SEH frames (`sysv64` / `win64`), and hooks in `pengvin-win32`, `pengvin-loader`, and `pengvin` to support Windows COFF/PE and Win64 ABI alongside upstream Unix SysV/ELF.
 - **Double-Click Launcher**: Running `pengvin.exe` with no arguments automatically opens the Slint GUI launcher.
-- **Upstream Linux Preserved**: All Linux-only subsystems (eBPF probes, Wayland isolation, Landlock/seccomp, PipeWire/ALSA, and Linux `.so` mods) remain intact behind `#[cfg(unix)]` / `#[cfg(target_os = "linux")]`.
+- **Upstream Linux Preserved**: Linux-only subsystems (eBPF probes, Wayland isolation, Landlock/seccomp, PipeWire/ALSA, Mesa RADV source builds, and Linux `.so` mods) remain intact behind `#[cfg(unix)]` / `#[cfg(target_os = "linux")]`.
 
 ---
 

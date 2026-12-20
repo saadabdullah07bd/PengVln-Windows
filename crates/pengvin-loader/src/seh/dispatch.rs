@@ -8,7 +8,7 @@ use super::table;
 use super::unwind::{Memory, Process, virtual_unwind};
 use super::*;
 
-pub(crate) unsafe extern "C" fn raise_exception(caller: &mut Context) -> ! {
+pub(crate) unsafe extern "sysv64" fn raise_exception(caller: &mut Context) -> ! {
     let count = (caller.gpr[R8] as u32).min(15) as usize;
     let arguments = caller.gpr[R9] as *const usize;
     let mut information = [0usize; 15];
@@ -22,7 +22,7 @@ pub(crate) unsafe extern "C" fn raise_exception(caller: &mut Context) -> ! {
     unsafe { dispatch(&mut record, caller, None) }
 }
 
-pub(crate) unsafe extern "C" fn rtl_raise_exception(caller: &mut Context) -> ! {
+pub(crate) unsafe extern "sysv64" fn rtl_raise_exception(caller: &mut Context) -> ! {
     // SAFETY: the caller's record.
     let Some(record) = (unsafe { (caller.gpr[RCX] as *mut ExceptionRecord).as_mut() }) else {
         report::abort("RtlRaiseException without a record")
@@ -145,7 +145,7 @@ fn bounds() -> (u64, u64) {
     crate::teb_peb::stack_range().map_or((0, u64::MAX), |(low, high)| (low as u64, high as u64))
 }
 
-pub(crate) unsafe extern "C" fn rtl_unwind_ex(caller: &mut Context) -> ! {
+pub(crate) unsafe extern "sysv64" fn rtl_unwind_ex(caller: &mut Context) -> ! {
     let memory = Process::new();
     let stack = |n: u64| memory.read(caller.rsp() + 0x20 + 8 * n).unwrap_or(0);
     let (scratch, history) = (stack(0) as *mut Context, stack(1) as *mut c_void);
@@ -153,7 +153,7 @@ pub(crate) unsafe extern "C" fn rtl_unwind_ex(caller: &mut Context) -> ! {
     unsafe { unwind(caller.gpr[RCX], caller.gpr[RDX], caller.gpr[R8] as *mut ExceptionRecord, caller.gpr[R9], caller, scratch, history) }
 }
 
-pub(crate) unsafe extern "C" fn rtl_unwind(caller: &mut Context) -> ! {
+pub(crate) unsafe extern "sysv64" fn rtl_unwind(caller: &mut Context) -> ! {
     // SAFETY: as above.
     unsafe {
         let (frame, ip, record, value) = (caller.gpr[RCX], caller.gpr[RDX], caller.gpr[R8] as *mut ExceptionRecord, caller.gpr[R9]);
@@ -318,7 +318,7 @@ pub(super) unsafe fn jump(context: &mut Context, buffer: *const u8) {
     }
 }
 
-pub(crate) unsafe extern "C" fn capture_stack_back_trace(caller: &mut Context) -> u64 {
+pub(crate) unsafe extern "sysv64" fn capture_stack_back_trace(caller: &mut Context) -> u64 {
     let (skip, count) = (caller.gpr[RCX] as u32 as usize, caller.gpr[RDX] as u32 as usize);
     let (out, hash) = (caller.gpr[R8] as *mut usize, caller.gpr[R9] as *mut u32);
     if out.is_null() {
@@ -406,8 +406,82 @@ fn first_title_context() -> Option<Context> {
         unsafe { _Unwind_Backtrace(step, (&raw mut first).cast()) };
         first
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        use pengvin_linux::fault::CONTEXT as WinContext;
+        unsafe extern "system" {
+            fn RtlCaptureContext(context: *mut WinContext);
+            fn RtlLookupFunctionEntry(
+                control_pc: u64,
+                image_base: *mut u64,
+                history_table: *mut c_void,
+            ) -> *const c_void;
+            fn RtlVirtualUnwind(
+                handler_type: u32,
+                image_base: u64,
+                control_pc: u64,
+                function_entry: *const c_void,
+                context_record: *mut WinContext,
+                handler_data: *mut *mut c_void,
+                establisher_frame: *mut u64,
+                context_pointers: *mut c_void,
+            ) -> *const c_void;
+        }
+        #[repr(C, align(16))]
+        struct AlignedWinContext(WinContext);
+        let memory = Process::new();
+        let mut aligned: AlignedWinContext = unsafe { std::mem::zeroed() };
+        let win = &mut aligned.0;
+        // SAFETY: `aligned` is 16-byte aligned and captures this thread's live context on stack.
+        unsafe { RtlCaptureContext(win) };
+        for _ in 0..128 {
+            let ip = win.Rip;
+            if ip == 0 {
+                break;
+            }
+            if table::is_title_code(ip) {
+                let mut context = Context {
+                    rip: ip,
+                    ..Default::default()
+                };
+                context.gpr[RSP] = win.Rsp;
+                context.gpr[RBX] = win.Rbx;
+                context.gpr[RBP] = win.Rbp;
+                context.gpr[R12] = win.R12;
+                context.gpr[R13] = win.R13;
+                context.gpr[R14] = win.R14;
+                context.gpr[R15] = win.R15;
+                return Some(context);
+            }
+            let prev_rsp = win.Rsp;
+            let mut base = 0u64;
+            let func = unsafe { RtlLookupFunctionEntry(ip, &raw mut base, std::ptr::null_mut()) };
+            if func.is_null() {
+                let Some(ret) = memory.read(win.Rsp) else {
+                    break;
+                };
+                win.Rip = ret;
+                win.Rsp = win.Rsp.wrapping_add(8);
+            } else {
+                let mut handler_data = std::ptr::null_mut();
+                let mut establisher = 0u64;
+                unsafe {
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        base,
+                        ip,
+                        func,
+                        win,
+                        &raw mut handler_data,
+                        &raw mut establisher,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            if win.Rsp < prev_rsp || (win.Rsp == prev_rsp && win.Rip == ip) {
+                break;
+            }
+        }
         None
     }
 }

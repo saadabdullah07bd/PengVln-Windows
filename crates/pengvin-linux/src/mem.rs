@@ -146,7 +146,7 @@ fn protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
     Ok(out)
 }
 
-fn set_protection(range: &Range<usize>, prot: i32) -> io::Result<()> {
+pub(crate) fn set_protection(range: &Range<usize>, prot: i32) -> io::Result<()> {
     #[cfg(unix)]
     // SAFETY: `range` is page-aligned and mapped (from `/proc/self/maps`); changing protection
     // makes no reference invalid.

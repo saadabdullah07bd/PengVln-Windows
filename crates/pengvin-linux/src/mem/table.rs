@@ -320,20 +320,47 @@ fn munmap(at: usize, len: usize) -> bool {
 }
 
 fn anywhere(len: usize, align: usize) -> Result<usize, Refused> {
-    let wide = len.checked_add(align).ok_or(Refused::Asked)?;
-    let got = hold_at(0, wide, 0);
-    if got == 0 {
-        return Err(Refused::kernel());
+    #[cfg(unix)]
+    {
+        let wide = len.checked_add(align).ok_or(Refused::Asked)?;
+        let got = hold_at(0, wide, 0);
+        if got == 0 {
+            return Err(Refused::kernel());
+        }
+        let base = got.next_multiple_of(align);
+        if base > got {
+            munmap(got, base - got);
+        }
+        let tail = got + wide - (base + len);
+        if tail > 0 {
+            munmap(base + len, tail);
+        }
+        Ok(base)
     }
-    let base = got.next_multiple_of(align);
-    if base > got {
-        munmap(got, base - got);
+    #[cfg(windows)]
+    {
+        if align <= 65536 {
+            let got = hold_at(0, len, 0);
+            return (got != 0).then_some(got).ok_or_else(Refused::kernel);
+        }
+        let wide = len.checked_add(align).ok_or(Refused::Asked)?;
+        for _ in 0..4 {
+            let got = hold_at(0, wide, 0);
+            if got == 0 {
+                return Err(Refused::kernel());
+            }
+            let base = got.next_multiple_of(align);
+            munmap(got, wide);
+            let exact = hold_at(base, len, MAP_FIXED_NOREPLACE);
+            if exact == base {
+                return Ok(base);
+            }
+            if exact != 0 {
+                munmap(exact, len);
+            }
+        }
+        Err(Refused::NoRoom)
     }
-    let tail = got + wide - (base + len);
-    if tail > 0 {
-        munmap(base + len, tail);
-    }
-    Ok(base)
 }
 
 pub(super) fn parse_maps(text: &str) -> Vec<(usize, usize)> {
@@ -350,9 +377,44 @@ pub(super) fn parse_maps(text: &str) -> Vec<(usize, usize)> {
 }
 
 fn mapped() -> Option<Vec<(usize, usize)>> {
-    Some(parse_maps(
-        &std::fs::read_to_string("/proc/self/maps").ok()?,
-    ))
+    #[cfg(unix)]
+    {
+        Some(parse_maps(
+            &std::fs::read_to_string("/proc/self/maps").ok()?,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_BASIC_INFORMATION, MEM_FREE, VirtualQuery,
+        };
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut addr = 0usize;
+        const USER_TOP: usize = 0x7FFF_FFFF_0000;
+        while addr < USER_TOP {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let ret = unsafe {
+                VirtualQuery(
+                    addr as *const _,
+                    &raw mut mbi,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if ret == 0 || mbi.RegionSize == 0 {
+                break;
+            }
+            let start = mbi.BaseAddress as usize;
+            let end = start.saturating_add(mbi.RegionSize);
+            if mbi.State != MEM_FREE {
+                match out.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => out.push((start, end)),
+                }
+            }
+            addr = end;
+        }
+        Some(out)
+    }
 }
 
 pub(super) fn first_gap(
@@ -376,6 +438,8 @@ pub(super) fn first_gap(
 }
 
 fn within(lowest: usize, highest: usize, align: usize, len: usize) -> Result<usize, Refused> {
+    #[cfg(windows)]
+    let align = align.max(65536);
     for _ in 0..4 {
         let taken = mapped().ok_or(Refused::NoRoom)?;
         let at = first_gap(&taken, lowest, highest, align, len).ok_or(Refused::NoRoom)?;

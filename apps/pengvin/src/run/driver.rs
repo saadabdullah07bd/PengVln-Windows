@@ -70,9 +70,13 @@ impl Driver {
     }
 
     fn nvidia(reason: &str) -> Self {
+        #[cfg(unix)]
+        let icd = Some(PathBuf::from(NVIDIA_ICD)).filter(|icd| icd.is_file());
+        #[cfg(windows)]
+        let icd = None;
         Self {
             family: Family::Nvidia,
-            icd: Some(PathBuf::from(NVIDIA_ICD)).filter(|icd| icd.is_file()),
+            icd,
             reason: reason.to_owned(),
         }
     }
@@ -84,11 +88,24 @@ impl Driver {
             reason: reason.to_owned(),
         };
         let has_nvidia = || gpus.iter().any(|gpu| gpu.vendor == NVIDIA) || nvidia_version().is_some();
+        #[cfg(unix)]
         let patched = Some(settings.paths.radv_icd());
+        #[cfg(windows)]
+        let patched: Option<PathBuf> = None;
         match &settings.driver.vulkan {
             Vulkan::Radv => named(Family::Radv, patched, "driver.vulkan"),
             Vulkan::Host if has_nvidia() => Self::nvidia("driver.vulkan"),
-            Vulkan::Host => named(Family::Radv, patched, "no NVIDIA GPU for driver.vulkan = host"),
+            Vulkan::Host => named(
+                Family::Radv,
+                #[cfg(unix)]
+                { patched },
+                #[cfg(windows)]
+                { None },
+                #[cfg(unix)]
+                "no NVIDIA GPU for driver.vulkan = host",
+                #[cfg(windows)]
+                "Windows Vulkan driver",
+            ),
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),
             Vulkan::Auto => {
                 match settings.driver.gpu.map(|card| card.vendor) {

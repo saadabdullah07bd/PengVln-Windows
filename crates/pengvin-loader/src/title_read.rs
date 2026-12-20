@@ -539,6 +539,41 @@ pub(crate) unsafe fn try_recover_guarded_signal(sig: c_int, uc: &mut ucontext_t)
     true
 }
 
+#[cfg(windows)]
+pub(crate) unsafe fn try_recover_guarded_win(
+    sig: std::ffi::c_int,
+    ctx: &mut pengvin_linux::fault::CONTEXT,
+) -> bool {
+    use pengvin_linux::fault::{SIGBUS, SIGFPE, SIGILL, SIGSEGV};
+    if !matches!(sig, SIGSEGV | SIGBUS | SIGILL | SIGFPE) {
+        return false;
+    }
+    let rec_ptr = CURRENT_RECOVERY
+        .try_with(Cell::get)
+        .unwrap_or(std::ptr::null_mut());
+    if rec_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `rec_ptr` is this thread's live stack `CallRecovery`.
+    let rec = unsafe { &mut *rec_ptr };
+    if rec.armed == 0 {
+        return false;
+    }
+    rec.armed = 0;
+    rec.fault_sig = sig as u32;
+    ctx.Rsp = rec.rsp;
+    ctx.Rbp = rec.rbp;
+    ctx.Rbx = rec.rbx;
+    ctx.R12 = rec.r12;
+    ctx.R13 = rec.r13;
+    ctx.R14 = rec.r14;
+    ctx.R15 = rec.r15;
+    ctx.Rax = u64::from(sig as u32);
+    ctx.EFlags &= !0x0400; // clear DF
+    ctx.Rip = pengvin_title_guarded_call_abort as *const () as usize as u64;
+    true
+}
+
 fn ensure_call_guard_installed() {
     CALL_GUARD_INIT.call_once(|| {
         let _ = crate::install_signal_handlers();

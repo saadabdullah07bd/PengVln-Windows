@@ -181,7 +181,26 @@ fn vise_preloaded() -> bool {
 }
 
 pub fn on_path(tool: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        std::env::split_paths(&path).any(|dir| dir.join(tool).is_file())
+    }
+    #[cfg(windows)]
+    {
+        let exts = [".exe", ".cmd", ".bat", ""];
+        std::env::split_paths(&path).any(|dir| {
+            exts.iter().any(|ext| {
+                if ext.is_empty() {
+                    dir.join(tool).is_file()
+                } else {
+                    dir.join(format!("{tool}{ext}")).is_file()
+                }
+            })
+        })
+    }
 }
 
 pub fn sudo(args: &[&str]) -> Option<Vec<u8>> {

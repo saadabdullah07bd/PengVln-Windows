@@ -82,6 +82,7 @@ impl AudioSpec {
 pub enum SinkBackend {
     PipeWirePulse,
     Alsa,
+    Wasapi,
     Null,
 }
 
@@ -930,6 +931,10 @@ fn open_backend(spec: AudioSpec, preferred: Option<SinkBackend>) -> Result<Box<d
                 Ok(Box::new(linux_backends::PulseSimpleBackend::open(spec)?))
             }
             SinkBackend::Alsa => Ok(Box::new(linux_backends::AlsaBackend::open(spec)?)),
+            #[cfg(windows)]
+            SinkBackend::Wasapi => Ok(Box::new(wasapi_win::WasapiBackend::open(spec)?)),
+            #[cfg(not(windows))]
+            SinkBackend::Wasapi => Err(SinkError::BackendUnavailable("wasapi")),
         };
     }
 
@@ -938,6 +943,21 @@ fn open_backend(spec: AudioSpec, preferred: Option<SinkBackend>) -> Result<Box<d
         return Ok(Box::new(NullBackend::new(spec)));
     }
 
+    #[cfg(windows)]
+    match wasapi_win::WasapiBackend::open(spec) {
+        Ok(b) => {
+            tracing::info!(
+                rate = spec.sample_rate,
+                channels = spec.channels,
+                period_frames = spec.period_frames,
+                "audio sink: opened WASAPI backend"
+            );
+            return Ok(Box::new(b));
+        }
+        Err(e) => tracing::warn!("audio sink: WASAPI unavailable: {e}"),
+    }
+
+    #[cfg(unix)]
     match linux_backends::PulseSimpleBackend::open(spec) {
         Ok(b) => {
             tracing::info!(
@@ -950,6 +970,7 @@ fn open_backend(spec: AudioSpec, preferred: Option<SinkBackend>) -> Result<Box<d
         }
         Err(e) => tracing::debug!("audio sink: PipeWire/PulseSimple unavailable: {e}"),
     }
+    #[cfg(unix)]
     match linux_backends::AlsaBackend::open(spec) {
         Ok(b) => {
             tracing::info!(
@@ -1791,6 +1812,8 @@ impl Drop for AudioSink {
     }
 }
 
+#[cfg(windows)]
+pub(crate) mod wasapi_win;
 pub(crate) mod pw_native;
 
 #[cfg(test)]

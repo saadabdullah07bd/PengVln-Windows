@@ -4,10 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::Result;
 #[cfg(unix)]
 use libc::{SIGILL, c_int, siginfo_t, ucontext_t};
-#[cfg(unix)]
 use pengvin_linux::fault::{self, Order};
-#[cfg(windows)]
-use pengvin_linux::fault;
 
 use crate::console_insn_decode::{
     self as decode, CMP_FLAGS, ConsoleOnly, MissingFeatures, StaticSite, cmp_flags,
@@ -24,7 +21,13 @@ pub fn install() -> Result<()> {
     }
     #[cfg(windows)]
     {
-        Ok(())
+        fault::install().map_err(anyhow::Error::msg)?;
+        fault::register(
+            Order::Instructions,
+            &[fault::SIGILL],
+            on_illegal_instruction_win,
+        )
+        .map_err(anyhow::Error::msg)
     }
 }
 
@@ -359,6 +362,16 @@ fn read_code(at: usize, out: &mut [u8; 16]) -> usize {
     0
 }
 
+trait CpuContext {
+    fn rip(&self) -> u64;
+    fn set_rip(&mut self, rip: u64);
+    fn get_gpr(&self, n: u8) -> u64;
+    fn set_gpr(&mut self, n: u8, val: u64);
+    fn set_cmp_flags(&mut self, a: u64, b: u64);
+    fn get_xmm(&self, idx: u8) -> Option<(u64, u64)>;
+    fn set_xmm(&mut self, idx: u8, low: u64, high: u64) -> bool;
+}
+
 #[cfg(unix)]
 fn reg_index(n: u8) -> usize {
     (match n & 15 {
@@ -382,19 +395,112 @@ fn reg_index(n: u8) -> usize {
 }
 
 #[cfg(unix)]
-fn get_gpr(uc: &ucontext_t, n: u8) -> u64 {
-    uc.uc_mcontext.gregs[reg_index(n)] as u64
+impl CpuContext for ucontext_t {
+    fn rip(&self) -> u64 {
+        self.uc_mcontext.gregs[libc::REG_RIP as usize] as u64
+    }
+    fn set_rip(&mut self, rip: u64) {
+        self.uc_mcontext.gregs[libc::REG_RIP as usize] = rip as i64;
+    }
+    fn get_gpr(&self, n: u8) -> u64 {
+        self.uc_mcontext.gregs[reg_index(n)] as u64
+    }
+    fn set_gpr(&mut self, n: u8, val: u64) {
+        self.uc_mcontext.gregs[reg_index(n)] = val as i64;
+    }
+    fn set_cmp_flags(&mut self, a: u64, b: u64) {
+        let efl = &mut self.uc_mcontext.gregs[libc::REG_EFL as usize];
+        *efl = (*efl & !(CMP_FLAGS as i64)) | (cmp_flags(a, b) as i64);
+    }
+    fn get_xmm(&self, idx: u8) -> Option<(u64, u64)> {
+        let fp = self.uc_mcontext.fpregs;
+        if fp.is_null() {
+            return None;
+        }
+        // SAFETY: the kernel's fxsave state in the signal frame.
+        let e = unsafe { (*fp)._xmm[idx as usize & 15].element };
+        let low = u64::from(e[0]) | (u64::from(e[1]) << 32);
+        let high = u64::from(e[2]) | (u64::from(e[3]) << 32);
+        Some((low, high))
+    }
+    fn set_xmm(&mut self, idx: u8, low: u64, high: u64) -> bool {
+        let fp = self.uc_mcontext.fpregs;
+        if fp.is_null() {
+            return false;
+        }
+        // SAFETY: the kernel's fxsave state in the signal frame.
+        let d = unsafe { &mut (*fp)._xmm[idx as usize & 15].element };
+        d[0] = low as u32;
+        d[1] = (low >> 32) as u32;
+        d[2] = high as u32;
+        d[3] = (high >> 32) as u32;
+        true
+    }
 }
 
-#[cfg(unix)]
-fn set_gpr(uc: &mut ucontext_t, n: u8, val: u64) {
-    uc.uc_mcontext.gregs[reg_index(n)] = val as i64;
-}
-
-#[cfg(unix)]
-fn set_cmp_flags(uc: &mut ucontext_t, a: u64, b: u64) {
-    let efl = &mut uc.uc_mcontext.gregs[libc::REG_EFL as usize];
-    *efl = (*efl & !(CMP_FLAGS as i64)) | (cmp_flags(a, b) as i64);
+#[cfg(windows)]
+impl CpuContext for fault::CONTEXT {
+    fn rip(&self) -> u64 {
+        self.Rip
+    }
+    fn set_rip(&mut self, rip: u64) {
+        self.Rip = rip;
+    }
+    fn get_gpr(&self, n: u8) -> u64 {
+        match n & 15 {
+            0 => self.Rax,
+            1 => self.Rcx,
+            2 => self.Rdx,
+            3 => self.Rbx,
+            4 => self.Rsp,
+            5 => self.Rbp,
+            6 => self.Rsi,
+            7 => self.Rdi,
+            8 => self.R8,
+            9 => self.R9,
+            10 => self.R10,
+            11 => self.R11,
+            12 => self.R12,
+            13 => self.R13,
+            14 => self.R14,
+            _ => self.R15,
+        }
+    }
+    fn set_gpr(&mut self, n: u8, val: u64) {
+        match n & 15 {
+            0 => self.Rax = val,
+            1 => self.Rcx = val,
+            2 => self.Rdx = val,
+            3 => self.Rbx = val,
+            4 => self.Rsp = val,
+            5 => self.Rbp = val,
+            6 => self.Rsi = val,
+            7 => self.Rdi = val,
+            8 => self.R8 = val,
+            9 => self.R9 = val,
+            10 => self.R10 = val,
+            11 => self.R11 = val,
+            12 => self.R12 = val,
+            13 => self.R13 = val,
+            14 => self.R14 = val,
+            _ => self.R15 = val,
+        }
+    }
+    fn set_cmp_flags(&mut self, a: u64, b: u64) {
+        self.EFlags = (self.EFlags & !CMP_FLAGS) | cmp_flags(a, b);
+    }
+    fn get_xmm(&self, idx: u8) -> Option<(u64, u64)> {
+        // SAFETY: `FltSave` is always inline in `CONTEXT` on x64 Windows.
+        let m = unsafe { self.Anonymous.FltSave.XmmRegisters[idx as usize & 15] };
+        Some((m.Low, m.High as u64))
+    }
+    fn set_xmm(&mut self, idx: u8, low: u64, high: u64) -> bool {
+        // SAFETY: `FltSave` is always inline in `CONTEXT` on x64 Windows.
+        let m = unsafe { &mut self.Anonymous.FltSave.XmmRegisters[idx as usize & 15] };
+        m.Low = low;
+        m.High = high as i64;
+        true
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -519,8 +625,7 @@ fn note_once(what: ConsoleOnly) {
 /// when `rip` points at the `clzero` instruction (7 bytes into the loop).
 /// Returns `Some(true)` if handled, `Some(false)` if memory is not writable,
 /// or `None` if the bytes around `rip` do not match form 2.
-#[cfg(unix)]
-fn try_emulate_clzero_loop2(uc: &mut ucontext_t, rip: usize) -> Option<bool> {
+fn try_emulate_clzero_loop2<C: CpuContext>(uc: &mut C, rip: usize) -> Option<bool> {
     let start_va = rip.checked_sub(7)?;
     let mut window = [0u8; 15];
     if !fault::read(start_va, &mut window) {
@@ -528,18 +633,18 @@ fn try_emulate_clzero_loop2(uc: &mut ucontext_t, rip: usize) -> Option<bool> {
     }
     let loop2 = decode::decode_clzero_loop2(&window)?;
 
-    let first_line = (get_gpr(uc, 0) as usize) & !63;
+    let first_line = (uc.get_gpr(0) as usize) & !63;
     // SAFETY: the lines the title's own `clzero` names, title memory it would zero itself.
     if unsafe { fault::zero_lines(first_line, 1) } == 0 {
         return Some(false);
     }
     tally::zeroed(64);
 
-    let a_init = get_gpr(uc, loop2.ptr_reg);
-    let limit = get_gpr(uc, loop2.limit_reg);
+    let a_init = uc.get_gpr(loop2.ptr_reg);
+    let limit = uc.get_gpr(loop2.limit_reg);
     if a_init >= limit {
-        set_cmp_flags(uc, a_init, limit);
-        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = (rip as u64).wrapping_add(8) as i64;
+        uc.set_cmp_flags(a_init, limit);
+        uc.set_rip((rip as u64).wrapping_add(8));
         return Some(true);
     }
 
@@ -554,29 +659,41 @@ fn try_emulate_clzero_loop2(uc: &mut ucontext_t, rip: usize) -> Option<bool> {
     }
     if done < wanted {
         let next_rax = a_init.wrapping_add((done * 64) as u64);
-        set_gpr(uc, 0, next_rax);
-        set_gpr(uc, loop2.ptr_reg, next_rax.wrapping_add(64));
+        uc.set_gpr(0, next_rax);
+        uc.set_gpr(loop2.ptr_reg, next_rax.wrapping_add(64));
         return Some(true);
     }
     let last_rax = a_init.wrapping_add(((done - 1) * 64) as u64);
     let final_a = a_init.wrapping_add((done * 64) as u64);
-    set_gpr(uc, 0, last_rax);
-    set_gpr(uc, loop2.ptr_reg, final_a);
-    set_cmp_flags(uc, final_a, limit);
-    uc.uc_mcontext.gregs[libc::REG_RIP as usize] = (rip as u64).wrapping_add(8) as i64;
+    uc.set_gpr(0, last_rax);
+    uc.set_gpr(loop2.ptr_reg, final_a);
+    uc.set_cmp_flags(final_a, limit);
+    uc.set_rip((rip as u64).wrapping_add(8));
     Some(true)
 }
 
-/// over it. Runs on the alternate signal stack with no locks and no allocations.
-///
-/// # Safety
-/// The router's arguments, the kernel's signal frame.
 #[cfg(unix)]
 unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     if sig != SIGILL || info.si_code <= 0 {
         return false;
     }
-    let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
+    emulate_illegal_instruction(uc)
+}
+
+#[cfg(windows)]
+unsafe fn on_illegal_instruction_win(
+    sig: std::ffi::c_int,
+    _info: &fault::EXCEPTION_RECORD,
+    uc: &mut fault::CONTEXT,
+) -> bool {
+    if sig != fault::SIGILL {
+        return false;
+    }
+    emulate_illegal_instruction(uc)
+}
+
+fn emulate_illegal_instruction<C: CpuContext>(uc: &mut C) -> bool {
+    let rip = uc.rip() as usize;
     let mut buf = [0u8; 16];
     let n = read_code(rip, &mut buf);
     if n == 0 {
@@ -599,11 +716,11 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
             limit,
             clwb_len,
         } => {
-            let base_val = get_gpr(uc, base);
-            let limit_val = get_gpr(uc, limit);
+            let base_val = uc.get_gpr(base);
+            let limit_val = uc.get_gpr(limit);
             if let Some(end) = decode::clwb_loop_end(base_val, limit_val) {
-                set_gpr(uc, base, end);
-                set_cmp_flags(uc, end, limit_val);
+                uc.set_gpr(base, end);
+                uc.set_cmp_flags(end, limit_val);
             } else {
                 advance = u64::from(clwb_len);
             }
@@ -621,7 +738,7 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
                 return handled;
             }
             let a32 = code[..len - 3].contains(&0x67);
-            let rax = get_gpr(uc, 0);
+            let rax = uc.get_gpr(0);
             let line = (if a32 { rax & 0xFFFF_FFFF } else { rax } as usize) & !63;
             // SAFETY: the lines the title's own `clzero` names, title memory it would zero itself.
             if unsafe { fault::zero_lines(line, 1) } == 0 {
@@ -630,8 +747,8 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
             tally::zeroed(64);
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
-            let start = get_gpr(uc, 0) as usize;
-            let end = get_gpr(uc, end_reg) as usize;
+            let start = uc.get_gpr(0) as usize;
+            let end = uc.get_gpr(end_reg) as usize;
             const MOST: usize = (2 << 30) / 64;
             let wanted = if end > start {
                 (end - start).div_ceil(64)
@@ -647,15 +764,15 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
             }
             tally::zeroed((done * 64) as u64);
             let next_rax = (start as u64).wrapping_add((done * 64) as u64);
-            set_gpr(uc, 0, next_rax);
+            uc.set_gpr(0, next_rax);
             if done < wanted {
                 record_emulated(what);
                 return true;
             }
-            set_cmp_flags(uc, next_rax, end as u64);
+            uc.set_cmp_flags(next_rax, end as u64);
         }
         ConsoleOnly::Rdpru => {
-            let known = (get_gpr(uc, 1) as u32) <= 1;
+            let known = (uc.get_gpr(1) as u32) <= 1;
             let cycles = if known {
                 #[cfg(target_arch = "x86_64")]
                 // SAFETY: `rdtsc` has no preconditions and touches no memory or flags.
@@ -669,8 +786,8 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
             } else {
                 0
             };
-            set_gpr(uc, 0, cycles & 0xFFFF_FFFF);
-            set_gpr(uc, 2, cycles >> 32);
+            uc.set_gpr(0, cycles & 0xFFFF_FFFF);
+            uc.set_gpr(2, cycles >> 32);
         }
         ConsoleOnly::Rdpid(r) => {
             #[cfg(target_arch = "x86_64")]
@@ -682,30 +799,25 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
             };
             #[cfg(not(target_arch = "x86_64"))]
             let aux = 0u64;
-            set_gpr(uc, r, aux);
+            uc.set_gpr(r, aux);
         }
         ConsoleOnly::Extrq { dst, src, len, idx } => {
-            let fp = uc.uc_mcontext.fpregs;
-            if fp.is_null() {
-                return false;
-            }
-            // SAFETY: the kernel's fxsave state in the signal frame.
-            let xmm = unsafe { &mut (*fp)._xmm };
             let (len, idx) = match src {
                 Some(s) => {
-                    let e = xmm[s as usize & 15].element;
-                    let low = u64::from(e[0]) | (u64::from(e[1]) << 32);
+                    let Some((low, _)) = uc.get_xmm(s) else {
+                        return false;
+                    };
                     (low as u8, (low >> 8) as u8)
                 }
                 None => (len, idx),
             };
-            let d = &mut xmm[dst as usize & 15].element;
-            let d_low = u64::from(d[0]) | (u64::from(d[1]) << 32);
+            let Some((d_low, _)) = uc.get_xmm(dst) else {
+                return false;
+            };
             let out = decode::extrq(d_low, len, idx);
-            d[0] = out as u32;
-            d[1] = (out >> 32) as u32;
-            d[2] = 0;
-            d[3] = 0;
+            if !uc.set_xmm(dst, out, 0) {
+                return false;
+            }
         }
         ConsoleOnly::Insertq {
             dst,
@@ -714,30 +826,24 @@ unsafe fn on_illegal_instruction(sig: c_int, info: &siginfo_t, uc: &mut ucontext
             len,
             idx,
         } => {
-            let fp = uc.uc_mcontext.fpregs;
-            if fp.is_null() {
+            let Some((s_low, s_high)) = uc.get_xmm(src) else {
                 return false;
-            }
-            // SAFETY: the kernel's fxsave state in the signal frame.
-            let xmm = unsafe { &mut (*fp)._xmm };
-            let s = xmm[src as usize & 15].element;
-            let s_low = u64::from(s[0]) | (u64::from(s[1]) << 32);
-            let s_high = u64::from(s[2]) | (u64::from(s[3]) << 32);
+            };
             let (len, idx) = if reg {
                 (s_high as u8, (s_high >> 8) as u8)
             } else {
                 (len, idx)
             };
-            let d = &mut xmm[dst as usize & 15].element;
-            let d_low = u64::from(d[0]) | (u64::from(d[1]) << 32);
+            let Some((d_low, _)) = uc.get_xmm(dst) else {
+                return false;
+            };
             let out = decode::insertq(d_low, s_low, len, idx);
-            d[0] = out as u32;
-            d[1] = (out >> 32) as u32;
-            d[2] = 0;
-            d[3] = 0;
+            if !uc.set_xmm(dst, out, 0) {
+                return false;
+            }
         }
     }
-    uc.uc_mcontext.gregs[libc::REG_RIP as usize] = (rip as u64).wrapping_add(advance) as i64;
+    uc.set_rip((rip as u64).wrapping_add(advance));
     record_emulated(what);
     true
 }
@@ -872,8 +978,26 @@ mod tests {
     #[test]
     fn router_consumer_emulates_console_instructions_and_refuses_ud2_and_bad_clzero() {
         fault::install().unwrap();
-        let mut info: siginfo_t = unsafe { std::mem::zeroed() };
-        info.si_code = 1; // ILL_ILLOPC (positive, kernel-generated)
+        #[cfg(unix)]
+        fn make_uc() -> (siginfo_t, ucontext_t) {
+            let mut info: siginfo_t = unsafe { std::mem::zeroed() };
+            info.si_code = 1; // ILL_ILLOPC (positive, kernel-generated)
+            (info, unsafe { std::mem::zeroed() })
+        }
+        #[cfg(unix)]
+        unsafe fn dispatch(info: &siginfo_t, uc: &mut ucontext_t) -> bool {
+            unsafe { on_illegal_instruction(SIGILL, info, uc) }
+        }
+        #[cfg(windows)]
+        fn make_uc() -> (fault::EXCEPTION_RECORD, fault::CONTEXT) {
+            unsafe { (std::mem::zeroed(), std::mem::zeroed()) }
+        }
+        #[cfg(windows)]
+        unsafe fn dispatch(info: &fault::EXCEPTION_RECORD, uc: &mut fault::CONTEXT) -> bool {
+            unsafe { on_illegal_instruction_win(fault::SIGILL, info, uc) }
+        }
+
+        let (info, mut uc) = make_uc();
 
         let loop1 = map_code_page(&[
             0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3,
@@ -881,14 +1005,13 @@ mod tests {
         let mut block = vec![0xbbu8; 64 * 4];
         let first = (block.as_mut_ptr() as usize).next_multiple_of(64);
         let off = first - block.as_mut_ptr() as usize;
-        let mut uc: ucontext_t = unsafe { std::mem::zeroed() };
-        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = loop1 as i64;
-        set_gpr(&mut uc, 0, first as u64);
-        set_gpr(&mut uc, 2, (first + 128) as u64);
+        uc.set_rip(loop1 as u64);
+        uc.set_gpr(0, first as u64);
+        uc.set_gpr(2, (first + 128) as u64);
         // SAFETY: synthetic signal frame pointing at our mapped code page.
-        assert!(unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
-        assert_eq!(uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize, loop1 + 12);
-        assert_eq!(get_gpr(&uc, 0), (first + 128) as u64);
+        assert!(unsafe { dispatch(&info, &mut uc) });
+        assert_eq!(uc.rip() as usize, loop1 + 12);
+        assert_eq!(uc.get_gpr(0), (first + 128) as u64);
         assert!(block[off..off + 128].iter().all(|&b| b == 0));
         assert!(block[off + 128..off + 192].iter().all(|&b| b == 0xbb));
 
@@ -898,45 +1021,49 @@ mod tests {
         ]);
         block.fill(0xcc);
         uc = unsafe { std::mem::zeroed() };
-        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = (loop2 + 7) as i64;
-        set_gpr(&mut uc, 0, first as u64); // rax = first line
-        set_gpr(&mut uc, 8, (first + 64) as u64); // r8 = already stepped once
-        set_gpr(&mut uc, 9, (first + 128) as u64); // r9 = limit
-        assert!(unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
-        assert_eq!(uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize, loop2 + 15);
-        assert_eq!(get_gpr(&uc, 0), (first + 64) as u64);
-        assert_eq!(get_gpr(&uc, 8), (first + 128) as u64);
+        uc.set_rip((loop2 + 7) as u64);
+        uc.set_gpr(0, first as u64); // rax = first line
+        uc.set_gpr(8, (first + 64) as u64); // r8 = already stepped once
+        uc.set_gpr(9, (first + 128) as u64); // r9 = limit
+        assert!(unsafe { dispatch(&info, &mut uc) });
+        assert_eq!(uc.rip() as usize, loop2 + 15);
+        assert_eq!(uc.get_gpr(0), (first + 64) as u64);
+        assert_eq!(uc.get_gpr(8), (first + 128) as u64);
         assert!(block[off..off + 128].iter().all(|&b| b == 0));
         assert!(block[off + 128..off + 192].iter().all(|&b| b == 0xcc));
 
         let solo_clzero = map_code_page(&[0x0f, 0x01, 0xfc, 0xc3]);
         uc = unsafe { std::mem::zeroed() };
-        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = solo_clzero as i64;
-        set_gpr(&mut uc, 0, 4096); // unmapped below mmap_min_addr
-        assert!(!unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
+        uc.set_rip(solo_clzero as u64);
+        uc.set_gpr(0, 4096); // unmapped below min address
+        assert!(!unsafe { dispatch(&info, &mut uc) });
 
         let ud2 = map_code_page(&[0x0f, 0x0b, 0xc3]);
         uc = unsafe { std::mem::zeroed() };
-        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = ud2 as i64;
-        assert!(!unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
+        uc.set_rip(ud2 as u64);
+        assert!(!unsafe { dispatch(&info, &mut uc) });
 
         let sse4a = map_code_page(&[
             0x66, 0x0f, 0x78, 0xc1, 0x08, 0x04, // extrq xmm1, 8, 4
             0xf2, 0x0f, 0x78, 0xd1, 0x08, 0x08, // insertq xmm2, xmm1, 8, 8
             0xc3,
         ]);
-        let mut fp: libc::_libc_fpstate = unsafe { std::mem::zeroed() };
-        fp._xmm[1].element = [0x0000_0ab0, 0, 0xdead_beef, 0x1234_5678];
-        fp._xmm[2].element = [0x0000_0055, 0, 0xfeed_face, 0x8765_4321];
         uc = unsafe { std::mem::zeroed() };
-        uc.uc_mcontext.fpregs = &mut fp;
-        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = sse4a as i64;
-        assert!(unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
-        assert_eq!(uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize, sse4a + 6);
-        assert_eq!(fp._xmm[1].element, [0xab, 0, 0, 0]);
-        assert!(unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
-        assert_eq!(uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize, sse4a + 12);
-        assert_eq!(fp._xmm[2].element, [0xab55, 0, 0, 0]);
+        #[cfg(unix)]
+        let mut fp: libc::_libc_fpstate = unsafe { std::mem::zeroed() };
+        #[cfg(unix)]
+        {
+            uc.uc_mcontext.fpregs = &mut fp;
+        }
+        assert!(uc.set_xmm(1, 0x0000_0ab0, 0x1234_5678_dead_beef));
+        assert!(uc.set_xmm(2, 0x0000_0055, 0x8765_4321_feed_face));
+        uc.set_rip(sse4a as u64);
+        assert!(unsafe { dispatch(&info, &mut uc) });
+        assert_eq!(uc.rip() as usize, sse4a + 6);
+        assert_eq!(uc.get_xmm(1), Some((0xab, 0)));
+        assert!(unsafe { dispatch(&info, &mut uc) });
+        assert_eq!(uc.rip() as usize, sse4a + 12);
+        assert_eq!(uc.get_xmm(2), Some((0xab55, 0)));
     }
 
     #[test]
@@ -976,18 +1103,34 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
-                    let mut info: siginfo_t = unsafe { std::mem::zeroed() };
-                    info.si_code = 1; // ILL_ILLOPC (positive, kernel-generated)
-                    let mut uc: ucontext_t = unsafe { std::mem::zeroed() };
-                    uc.uc_mcontext.gregs[libc::REG_RIP as usize] = site as i64;
-                    barrier.wait();
-                    // SAFETY: a synthetic signal frame pointing at our mapped code page.
-                    assert!(unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
-                    assert_eq!(
-                        uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize,
-                        site + 3,
-                        "a thread resumed inside the instruction"
-                    );
+                    #[cfg(unix)]
+                    {
+                        let mut info: siginfo_t = unsafe { std::mem::zeroed() };
+                        info.si_code = 1; // ILL_ILLOPC (positive, kernel-generated)
+                        let mut uc: ucontext_t = unsafe { std::mem::zeroed() };
+                        uc.set_rip(site as u64);
+                        barrier.wait();
+                        // SAFETY: a synthetic signal frame pointing at our mapped code page.
+                        assert!(unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
+                        assert_eq!(
+                            uc.rip() as usize,
+                            site + 3,
+                            "a thread resumed inside the instruction"
+                        );
+                    }
+                    #[cfg(windows)]
+                    {
+                        let info: fault::EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+                        let mut uc: fault::CONTEXT = unsafe { std::mem::zeroed() };
+                        uc.set_rip(site as u64);
+                        barrier.wait();
+                        assert!(unsafe { on_illegal_instruction_win(fault::SIGILL, &info, &mut uc) });
+                        assert_eq!(
+                            uc.rip() as usize,
+                            site + 3,
+                            "a thread resumed inside the instruction"
+                        );
+                    }
                 });
             }
         });
@@ -1011,24 +1154,43 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
-                    let mut info: siginfo_t = unsafe { std::mem::zeroed() };
-                    info.si_code = 1; // ILL_ILLOPC
                     let mut block = vec![0xbbu8; 64 * 4];
                     let first = (block.as_mut_ptr() as usize).next_multiple_of(64);
                     let off = first - block.as_mut_ptr() as usize;
-                    let mut uc: ucontext_t = unsafe { std::mem::zeroed() };
-                    uc.uc_mcontext.gregs[libc::REG_RIP as usize] = site as i64;
-                    set_gpr(&mut uc, 0, first as u64);
-                    set_gpr(&mut uc, 2, (first + 128) as u64);
-                    barrier.wait();
-                    // SAFETY: a synthetic signal frame pointing at our mapped code page.
-                    assert!(unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
-                    assert_eq!(
-                        uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize,
-                        site + 12,
-                        "a thread resumed inside the loop"
-                    );
-                    assert_eq!(get_gpr(&uc, 0), (first + 128) as u64);
+                    #[cfg(unix)]
+                    {
+                        let mut info: siginfo_t = unsafe { std::mem::zeroed() };
+                        info.si_code = 1; // ILL_ILLOPC
+                        let mut uc: ucontext_t = unsafe { std::mem::zeroed() };
+                        uc.set_rip(site as u64);
+                        uc.set_gpr(0, first as u64);
+                        uc.set_gpr(2, (first + 128) as u64);
+                        barrier.wait();
+                        // SAFETY: a synthetic signal frame pointing at our mapped code page.
+                        assert!(unsafe { on_illegal_instruction(SIGILL, &info, &mut uc) });
+                        assert_eq!(
+                            uc.rip() as usize,
+                            site + 12,
+                            "a thread resumed inside the loop"
+                        );
+                        assert_eq!(uc.get_gpr(0), (first + 128) as u64);
+                    }
+                    #[cfg(windows)]
+                    {
+                        let info: fault::EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+                        let mut uc: fault::CONTEXT = unsafe { std::mem::zeroed() };
+                        uc.set_rip(site as u64);
+                        uc.set_gpr(0, first as u64);
+                        uc.set_gpr(2, (first + 128) as u64);
+                        barrier.wait();
+                        assert!(unsafe { on_illegal_instruction_win(fault::SIGILL, &info, &mut uc) });
+                        assert_eq!(
+                            uc.rip() as usize,
+                            site + 12,
+                            "a thread resumed inside the loop"
+                        );
+                        assert_eq!(uc.get_gpr(0), (first + 128) as u64);
+                    }
                     assert!(block[off..off + 128].iter().all(|&b| b == 0), "the loop's lines");
                     assert!(block[off + 128..].iter().all(|&b| b == 0xbb), "and no further");
                 });

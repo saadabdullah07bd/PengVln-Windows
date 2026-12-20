@@ -232,8 +232,12 @@ impl Table {
         let (fd, ours) = (pages.fd, pages.ours);
         let stored = self.stored_as(pages);
         if stored.is_err() && ours {
+            #[cfg(unix)]
             // SAFETY: `ours` says the table owns `fd`, and the refused store kept no copy of it.
             unsafe { libc::close(fd) };
+            #[cfg(windows)]
+            // SAFETY: `ours` says the table owns the Win32 HANDLE encoded in `fd`.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(fd as u32 as usize as *mut _) };
         }
         stored
     }
@@ -281,8 +285,12 @@ impl Table {
             munmap(stored.window, stored.pages.bytes);
         }
         if stored.pages.ours {
+            #[cfg(unix)]
             // SAFETY: `ours`: the store owns `fd`; nothing shows it now and the store is dropped below.
             unsafe { libc::close(stored.pages.fd) };
+            #[cfg(windows)]
+            // SAFETY: `ours` says the table owns the Win32 HANDLE encoded in `fd`.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(stored.pages.fd as u32 as usize as *mut _) };
         }
         self.stores[store.0 as usize] = None;
         Ok(())
@@ -603,8 +611,51 @@ pub fn ram(bytes: usize, window: bool) -> Result<Store, Refused> {
 }
 
 #[cfg(windows)]
-pub fn ram(_bytes: usize, _window: bool) -> Result<Store, Refused> {
-    Err(Refused::Kernel(libc::ENOSYS))
+pub fn ram(bytes: usize, window: bool) -> Result<Store, Refused> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            file: *mut std::ffi::c_void,
+            attrs: *const std::ffi::c_void,
+            protect: u32,
+            max_high: u32,
+            max_low: u32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+    }
+    if bytes == 0 || !bytes.is_multiple_of(PAGE) || window {
+        return Err(if window {
+            Refused::Kernel(libc::ENOSYS)
+        } else {
+            Refused::Asked
+        });
+    }
+    let size = bytes as u64;
+    // SAFETY: creating an anonymous pagefile-backed section object.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            (size >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    };
+    if handle.is_null() {
+        return Err(Refused::kernel());
+    }
+    store(Pages {
+        kind: Kind::Ram,
+        fd: handle as usize as RawFd,
+        ours: true,
+        bytes,
+        grain: bytes.next_power_of_two().max(PAGE),
+        offsets: vec![Some(0)],
+        whole: false,
+        window: false,
+    })
 }
 
 pub fn close(store: Store) -> Result<(), Refused> {

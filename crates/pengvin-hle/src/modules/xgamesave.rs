@@ -1131,11 +1131,13 @@ mod tests {
         Some((display, blobs.into_iter().map(text).collect()))
     }
 
+    #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
     }
 
+    #[cfg(unix)]
     fn refuse_reading(path: &Path) {
         set_mode(path, 0o000);
         assert!(std::fs::File::open(path).is_err(), "the mode did not refuse the read (run as root?)");
@@ -1714,6 +1716,7 @@ mod tests {
         assert!(!slot.join("v2").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_older_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1768,6 +1771,7 @@ mod tests {
         assert!(!old_b.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_old_layout_blob_that_cannot_be_read_waits_for_a_later_conversion() {
         let dir = tempfile::tempdir().unwrap();
@@ -1789,6 +1793,7 @@ mod tests {
         assert!(!old.exists(), "the old folder goes once converted");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_blob_held_without_sharing_keeps_the_older_version() {
         let dir = tempfile::tempdir().unwrap();

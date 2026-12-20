@@ -156,32 +156,55 @@ unsafe fn on_signal(
     true
 }
 
+#[cfg(windows)]
+unsafe fn on_exception_win(
+    sig: std::ffi::c_int,
+    _info: &fault::EXCEPTION_RECORD,
+    ctx: &mut fault::CONTEXT,
+) -> bool {
+    let Ok(buf) = ACTIVE.try_with(Cell::get) else {
+        return false;
+    };
+    if buf.is_null() {
+        return false;
+    }
+    let rip = ctx.Rip as usize;
+    // SAFETY: `buf` points to this thread's live stack `JmpBuf`.
+    unsafe {
+        (*buf).faulted = 1;
+        (*buf).signal = sig as u32;
+        (*buf).rip = rip;
+    }
+    ctx.EFlags &= !0x0400; // clear DF
+    ctx.Rcx = buf as usize as u64;
+    ctx.Rip = pengvin_mod_guard_land as *const () as usize as u64;
+    true
+}
+
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 fn ensure_installed() -> bool {
     if INSTALLED.load(Ordering::Acquire) {
         return true;
     }
+    let _ = fault::install();
     #[cfg(unix)]
-    {
-        let _ = fault::install();
-        if fault::register(
-            Order::ModGuard,
-            &[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE],
-            on_signal,
-        )
-        .is_ok()
-        {
-            INSTALLED.store(true, Ordering::Release);
-            return true;
-        }
-        false
-    }
+    let reg = fault::register(
+        Order::ModGuard,
+        &[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE],
+        on_signal,
+    );
     #[cfg(windows)]
-    {
+    let reg = fault::register(
+        Order::ModGuard,
+        &[fault::SIGSEGV, fault::SIGBUS, fault::SIGILL, fault::SIGFPE],
+        on_exception_win,
+    );
+    if reg.is_ok() {
         INSTALLED.store(true, Ordering::Release);
-        true
+        return true;
     }
+    false
 }
 
 /// Executes `func(arg)` under the host's `Order::ModGuard` hardware fault handler.

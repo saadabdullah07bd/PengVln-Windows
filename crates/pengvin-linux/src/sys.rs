@@ -86,11 +86,63 @@ pub fn affinity(tid: i32) -> io::Result<CpuMask> {
 }
 
 #[cfg(windows)]
-pub fn affinity(_tid: i32) -> io::Result<CpuMask> {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+pub fn affinity(tid: i32) -> io::Result<CpuMask> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, OpenThread,
+        THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinGroupAffinity {
+        mask: usize,
+        group: u16,
+        reserved: [u16; 3],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationThread(
+            thread_handle: *mut c_void,
+            info_class: u32,
+            info: *mut c_void,
+            info_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    const THREAD_GROUP_INFORMATION: u32 = 30;
+    let (handle, owned) = if tid == 0 {
+        // SAFETY: pseudo-handle does not need closing.
+        (unsafe { GetCurrentThread() }, false)
+    } else {
+        let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid as u32) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        (h, true)
+    };
+    let mut ga = WinGroupAffinity::default();
+    let status = unsafe {
+        NtQueryInformationThread(
+            handle,
+            THREAD_GROUP_INFORMATION,
+            (&raw mut ga).cast(),
+            size_of::<WinGroupAffinity>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if owned {
+        unsafe { CloseHandle(handle) };
+    }
+    if status >= 0 && ga.mask != 0 {
+        let mut mask: CpuMask = [0; 16];
+        mask[0] = ga.mask as u64;
+        return Ok(mask);
+    }
+
     let mut proc_mask: usize = 0;
     let mut sys_mask: usize = 0;
-    // SAFETY: valid out-pointers for `GetProcessAffinityMask`.
     if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -109,8 +161,44 @@ pub fn set_affinity(tid: i32, mask: &CpuMask) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn set_affinity(_tid: i32, _mask: &CpuMask) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+pub fn set_affinity(tid: i32, mask: &CpuMask) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, OpenThread, SetThreadAffinityMask, THREAD_QUERY_INFORMATION,
+        THREAD_SET_INFORMATION,
+    };
+    let bits = mask[0] as usize;
+    if bits == 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let (handle, owned) = if tid == 0 {
+        (unsafe { GetCurrentThread() }, false)
+    } else {
+        let h = unsafe {
+            OpenThread(
+                THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
+                0,
+                tid as u32,
+            )
+        };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        (h, true)
+    };
+    let prev = unsafe { SetThreadAffinityMask(handle, bits) };
+    let err = if prev == 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    if owned {
+        unsafe { CloseHandle(handle) };
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 #[cfg(unix)]

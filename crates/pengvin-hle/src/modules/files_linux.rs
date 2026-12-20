@@ -818,6 +818,7 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn w(s: &str) -> Vec<u16> {
@@ -969,14 +970,12 @@ mod tests {
 
         let wide_file = w(&format!(r"{letter}:\sub\crtfile.txt"));
         assert_eq!(_wchmod(wide_file.as_ptr(), 0x0100), 0);
-        assert_eq!(
-            std::fs::metadata(dir.path().join("Sub/CrtFile.txt"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o222,
-            0
-        );
+        let meta = std::fs::metadata(dir.path().join("Sub/CrtFile.txt"))
+            .unwrap()
+            .permissions();
+        assert!(meta.readonly());
+        #[cfg(unix)]
+        assert_eq!(meta.mode() & 0o222, 0);
         assert_eq!(_wchmod(wide_file.as_ptr(), 0x0100 | WIN_S_IWRITE), 0);
 
         let low_path = format!("{letter}:/sub/low.bin\0");

@@ -102,7 +102,10 @@ const PROGRAMS: &str =
     "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip";
 const PROGRAMS_SHA: &str = "004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222";
 const NOTICES: &str = "https://raw.githubusercontent.com/dashdogy/MFG-Unlocker/v1.7.3";
+#[cfg(unix)]
 const UNZIP: [tool::Need; 1] = [tool::tool("unzip", "unzip", "unzip", "unzip")];
+#[cfg(windows)]
+const UNZIP: [tool::Need; 1] = [tool::tool("tar", "tar", "tar", "tar")];
 const XEFG: [Piece; 6] = [
     INTEL[0],
     INTEL[1],
@@ -132,19 +135,40 @@ fn vulkan_programs(folder: &Path, reporter: &Reporter) -> Result<(), Failure> {
     tool::require("XeFG", &UNZIP)?;
     let zip = folder.join("programs.zip");
     fetch(PROGRAMS, PROGRAMS_SHA, &zip, reporter)?;
-    let out = Command::new("unzip")
-        .arg("-p")
-        .arg(&zip)
-        .arg("MFGUnlocker.dll")
-        .output()
-        .at("unzip")?;
     let path = folder.join(xefg::ARCHIVE);
-    if !out.status.success() {
-        return Err(Failure::Fetch(
-            "Could not extract the XeFG Vulkan shaders".into(),
-        ));
-    }
-    let programs = xefg::extract(&out.stdout).map_err(Failure::Fetch)?;
+    #[cfg(unix)]
+    let dll_bytes = {
+        let out = Command::new("unzip")
+            .arg("-p")
+            .arg(&zip)
+            .arg("MFGUnlocker.dll")
+            .output()
+            .at("unzip")?;
+        if !out.status.success() {
+            return Err(Failure::Fetch(
+                "Could not extract the XeFG Vulkan shaders".into(),
+            ));
+        }
+        out.stdout
+    };
+    #[cfg(windows)]
+    let dll_bytes = {
+        let out = Command::new("tar")
+            .arg("-xf")
+            .arg(&zip)
+            .arg("-C")
+            .arg(folder)
+            .arg("MFGUnlocker.dll")
+            .output()
+            .at("tar")?;
+        if !out.status.success() {
+            return Err(Failure::Fetch(
+                "Could not extract the XeFG Vulkan shaders".into(),
+            ));
+        }
+        std::fs::read(folder.join("MFGUnlocker.dll")).at("MFGUnlocker.dll")?
+    };
+    let programs = xefg::extract(&dll_bytes).map_err(Failure::Fetch)?;
     std::fs::write(&path, programs).at(path.display())?;
     if !verified(&path, xefg::ARCHIVE_SHA) {
         return Err(Failure::Fetch(
@@ -352,6 +376,7 @@ impl Sdk {
         }
         for p in missing {
             let to = self.dir.join(p.name);
+            let _ = std::fs::remove_file(&to);
             std::fs::rename(staging.path().join(p.name), &to).at(to.display())?;
         }
         reporter.note(&format!(
@@ -398,7 +423,13 @@ pub fn apex(settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
     let package = staging.path().join("package");
     reporter.installing("Downloading Apex NR FG Beta from Apex Compute…");
     fetch(ADDON, ADDON_SHA, &zip, reporter)?;
+    #[cfg(unix)]
     tool::shows(Command::new("unzip").arg("-q").arg(&zip).arg("-d").arg(&package), reporter).map_err(Failure::Fetch)?;
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(&package).at(package.display())?;
+        tool::shows(Command::new("tar").arg("-xf").arg(&zip).arg("-C").arg(&package), reporter).map_err(Failure::Fetch)?;
+    }
     let dir = package.join(apex::PROVIDER);
     if !apex::has_models(&dir) || !verified(&dir.join(apex::DLL), apex::SHA) {
         return Err(Failure::Fetch("Apex NR provider verification failed".into()));

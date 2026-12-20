@@ -8,6 +8,11 @@ use anyhow::Result;
 #[cfg(unix)]
 use libc::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, c_int, siginfo_t, ucontext_t};
 #[cfg(windows)]
+use pengvin_linux::fault::{
+    CONTEXT as WinContext, EXCEPTION_RECORD as WinExceptionRecord, SIGBUS, SIGFPE, SIGILL,
+    SIGSEGV, SIGTRAP,
+};
+#[cfg(windows)]
 use std::ffi::c_int;
 
 use super::*;
@@ -60,7 +65,15 @@ pub fn install_signal_handlers() -> Result<()> {
         .map_err(anyhow::Error::msg);
     }
     #[cfg(windows)]
-    Ok(())
+    {
+        pengvin_linux::fault::install().map_err(anyhow::Error::msg)?;
+        pengvin_linux::fault::register(
+            pengvin_linux::fault::Order::Title,
+            &[SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP],
+            on_fault_win,
+        )
+        .map_err(anyhow::Error::msg)
+    }
 }
 
 pub(crate) fn signal_write(msg: &[u8]) {
@@ -270,9 +283,81 @@ unsafe fn privileged(pc: u64) -> bool {
     }
 }
 
+#[cfg(windows)]
+/// # Safety
+/// The Windows VEH router's exception record and context.
+unsafe fn on_fault_win(sig: c_int, info: &WinExceptionRecord, uc: &mut WinContext) -> bool {
+    if unsafe { redirect_win(sig, info, uc) } {
+        return true;
+    }
+    unsafe { crate::title_read::try_recover_guarded_win(sig, uc) }
+}
+
+#[cfg(windows)]
+unsafe fn redirect_win(_sig: c_int, info: &WinExceptionRecord, uc: &mut WinContext) -> bool {
+    let at = uc.Rip;
+    if !table::is_title_code(at) {
+        return false;
+    }
+    let Some((low, high)) = crate::teb_peb::teb_stack() else {
+        return false;
+    };
+    let rsp = uc.Rsp;
+    let state_len: u64 = 512;
+    let state_at = (rsp.wrapping_sub(GAP + state_len)) & !63;
+    let fault_at = (state_at.wrapping_sub(size_of::<Fault>() as u64)) & !63;
+    if rsp > high as u64 || fault_at < low as u64 + DISPATCH_ROOM {
+        return false;
+    }
+    let fault = fault_at as *mut Fault;
+    // SAFETY: free stack of this thread below `rsp`.
+    unsafe {
+        std::ptr::write_bytes(fault as *mut u8, 0, size_of::<Fault>());
+        let flt_src = (&raw const uc.Anonymous.FltSave) as *const u8;
+        std::ptr::copy_nonoverlapping(flt_src, state_at as *mut u8, state_len as usize);
+        (*fault).state = state_at as *const u8;
+        (*fault).xsave = false;
+        let context = &mut (*fault).context;
+        context_of_win(uc, context);
+        let code = info.ExceptionCode as u32;
+        let mut record = ExceptionRecord::new(
+            code,
+            info.ExceptionFlags,
+            info.ExceptionAddress as usize,
+            &[],
+        );
+        let count = usize::from(info.NumberParameters as u8).min(15);
+        record.count = count as u32;
+        record.information[..count].copy_from_slice(&info.ExceptionInformation[..count]);
+        (*fault).record = record;
+        (*fault).fail_fast = code == STATUS_STACK_BUFFER_OVERRUN;
+    }
+    uc.Rsp = fault_at;
+    uc.Rip = frames::pengvin_seh_fault_entry as *const () as usize as u64;
+    // `frames::pengvin_seh_fault_entry` pops `rdi` and forwards to `extern "sysv64" fn dispatch_fault`.
+    uc.Rdi = fault_at;
+    uc.EFlags &= !0x500;
+    true
+}
+
+#[cfg(windows)]
+unsafe fn context_of_win(uc: &WinContext, context: &mut Context) {
+    context.gpr = [
+        uc.Rax, uc.Rcx, uc.Rdx, uc.Rbx, uc.Rsp, uc.Rbp, uc.Rsi, uc.Rdi,
+        uc.R8, uc.R9, uc.R10, uc.R11, uc.R12, uc.R13, uc.R14, uc.R15,
+    ];
+    context.rip = uc.Rip;
+    context.eflags = uc.EFlags;
+    context.flags = CONTEXT_FULL_SEGMENTS;
+    context.segments = [uc.SegCs, uc.SegDs, uc.SegEs, uc.SegFs, uc.SegGs, uc.SegSs];
+    // SAFETY: `XSAVE_FORMAT` has identical 512-byte layout to `FloatSave`.
+    context.float = unsafe { std::ptr::read_unaligned((&raw const uc.Anonymous.FltSave).cast::<FloatSave>()) };
+    context.mxcsr = uc.MxCsr;
+}
+
 /// # Safety
 /// Called by [`frames`]'s fault entry with the fault [`redirect`] wrote.
-pub(crate) unsafe extern "C" fn dispatch_fault(fault: *mut Fault) -> ! {
+pub(crate) unsafe extern "sysv64" fn dispatch_fault(fault: *mut Fault) -> ! {
     // SAFETY: the caller's contract.
     let fault = unsafe { &mut *fault };
     if fault.fail_fast {

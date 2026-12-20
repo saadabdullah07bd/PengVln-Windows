@@ -1,4 +1,5 @@
 use std::cell::Cell;
+#[cfg(unix)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -6,8 +7,6 @@ use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use libc::{PROT_EXEC, PROT_READ, PROT_WRITE, SIGBUS, SIGSEGV, c_int, siginfo_t, ucontext_t};
 #[cfg(windows)]
 use libc::c_int;
-#[cfg(windows)]
-use std::ffi::c_void as _;
 #[cfg(windows)]
 use crate::mem::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
@@ -295,6 +294,11 @@ impl Retry {
     }
 }
 
+#[cfg(windows)]
+fn monotonic_nanos() -> Option<u64> {
+    None
+}
+
 #[cfg(unix)]
 fn monotonic_nanos() -> Option<u64> {
     let mut time = libc::timespec {
@@ -365,7 +369,8 @@ pub(super) fn install() -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        Ok(())
+        fault::install()?;
+        fault::register(Order::Dirty, &[fault::SIGSEGV], on_fault_win)
     }
 }
 
@@ -524,8 +529,7 @@ fn protect(at: usize, end: usize, prot: c_int) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = (at, end, prot);
-        false
+        crate::mem::set_protection(&(at..end), prot).is_ok()
     }
 }
 
@@ -912,28 +916,7 @@ fn gave(word: &AtomicU64, done: bool) {
     }
 }
 
-/// [`Order::Dirty`]: a write fault on a page this watch protects for writing: `SIGSEGV` with
-/// `SEGV_ACCERR` where `mprotect` took the access, `SIGBUS` with `BUS_ADRERR` where the signalled
-/// userfaultfd did. Async-signal-safe: atomics, `mprotect` or the userfaultfd's `ioctl`, and
-#[cfg(unix)]
-/// `write` on failure.
-unsafe fn on_fault(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
-    const WRITE_FAULT: i64 = 2;
-    // `SEGV_ACCERR` and `BUS_ADRERR` (`asm-generic/siginfo.h`).
-    const ACCERR: c_int = 2;
-    const ADRERR: c_int = 2;
-    let signalled = match (sig, info.si_code) {
-        (SIGSEGV, ACCERR) => false,
-        (SIGBUS, ADRERR) => true,
-        _ => return false,
-    };
-    if uc.uc_mcontext.gregs[libc::REG_ERR as usize] & WRITE_FAULT == 0 {
-        return false;
-    }
-    // SAFETY: the kernel's `siginfo_t` for a SIGSEGV or a SIGBUS carries the address.
-    let address = unsafe { info.si_addr() } as usize;
-    let page = address & !(PAGE - 1);
-    let instruction = uc.uc_mcontext.gregs[libc::REG_RIP as usize];
+fn handle_write_fault(page: usize, address: usize, instruction: i64, signalled: bool) -> bool {
     let retried = if signalled {
         SIGNALLED_RETRY
             .get()
@@ -962,10 +945,56 @@ unsafe fn on_fault(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     if !given {
         let line =
             b"mem::dirty: write access could not be given back to a watched page; default action\n";
+        #[cfg(unix)]
         // SAFETY: a plain write of our own bytes.
         unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(line);
+        }
     }
     given
+}
+
+/// [`Order::Dirty`]: a write fault on a page this watch protects for writing: `SIGSEGV` with
+/// `SEGV_ACCERR` where `mprotect` took the access, `SIGBUS` with `BUS_ADRERR` where the signalled
+/// userfaultfd did. Async-signal-safe: atomics, `mprotect` or the userfaultfd's `ioctl`, and
+/// `write` on failure.
+#[cfg(unix)]
+unsafe fn on_fault(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
+    const WRITE_FAULT: i64 = 2;
+    // `SEGV_ACCERR` and `BUS_ADRERR` (`asm-generic/siginfo.h`).
+    const ACCERR: c_int = 2;
+    const ADRERR: c_int = 2;
+    let signalled = match (sig, info.si_code) {
+        (SIGSEGV, ACCERR) => false,
+        (SIGBUS, ADRERR) => true,
+        _ => return false,
+    };
+    if uc.uc_mcontext.gregs[libc::REG_ERR as usize] & WRITE_FAULT == 0 {
+        return false;
+    }
+    // SAFETY: the kernel's `siginfo_t` for a SIGSEGV or a SIGBUS carries the address.
+    let address = unsafe { info.si_addr() } as usize;
+    let page = address & !(PAGE - 1);
+    let instruction = uc.uc_mcontext.gregs[libc::REG_RIP as usize];
+    handle_write_fault(page, address, instruction, signalled)
+}
+
+#[cfg(windows)]
+unsafe fn on_fault_win(
+    sig: c_int,
+    info: &fault::EXCEPTION_RECORD,
+    uc: &mut fault::CONTEXT,
+) -> bool {
+    if sig != fault::SIGSEGV || info.NumberParameters < 2 || info.ExceptionInformation[0] != 1 {
+        return false;
+    }
+    let address = info.ExceptionInformation[1];
+    let page = address & !(PAGE - 1);
+    let instruction = uc.Rip as i64;
+    handle_write_fault(page, address, instruction, false)
 }
 
 #[cfg(test)]

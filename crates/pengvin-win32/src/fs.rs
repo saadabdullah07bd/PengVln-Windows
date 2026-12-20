@@ -477,10 +477,27 @@ pub fn mount(root: &Path) -> Option<char> {
     if let Some((&letter, _)) = table.iter().find(|(_, r)| **r == root) {
         return Some(letter);
     }
+    let is_unused = |l: &char| {
+        if table.contains_key(l) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            !Path::new(&format!("{l}:\\")).exists()
+        }
+        #[cfg(not(windows))]
+        true
+    };
     let letter = (b'D'..=b'Z')
         .rev()
         .map(char::from)
-        .find(|l| !table.contains_key(l))?;
+        .find(&is_unused)
+        .or_else(|| {
+            (b'D'..=b'Z')
+                .rev()
+                .map(char::from)
+                .find(|l| !table.contains_key(l))
+        })?;
     table.insert(letter, root);
     Some(letter)
 }
@@ -499,7 +516,18 @@ pub fn unmount(letter: char) -> Option<PathBuf> {
 }
 
 pub fn drive_root(letter: char) -> Option<PathBuf> {
-    drives().get(&letter.to_ascii_uppercase()).cloned()
+    let upper = letter.to_ascii_uppercase();
+    if let Some(mapped) = drives().get(&upper).cloned() {
+        return Some(mapped);
+    }
+    #[cfg(windows)]
+    {
+        let native = PathBuf::from(format!("{upper}:\\"));
+        if native.exists() {
+            return Some(native);
+        }
+    }
+    None
 }
 
 pub fn logical_drives_mask() -> u32 {
@@ -805,6 +833,15 @@ pub fn host_to_win_path(path: &Path) -> String {
         }
     } else {
         let s = path.to_string_lossy().replace('/', "\\");
+        #[cfg(windows)]
+        {
+            let bytes = s.as_bytes();
+            if (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+                || s.starts_with(r"\\")
+            {
+                return s;
+            }
+        }
         format!("Z:{s}")
     }
 }

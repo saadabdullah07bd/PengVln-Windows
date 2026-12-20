@@ -996,15 +996,19 @@ mod tests {
     fn title_images_report_their_original_path() {
         let base = 0x7000_0000_0000;
         runtime::set_image_path(base, std::path::Path::new("/title/game.exe"));
+        let expected = pengvin_win32::fs::host_to_win_path(
+            &std::path::absolute(std::path::Path::new("/title/game.exe")).unwrap(),
+        );
         let module = base as *mut c_void;
         let mut buf = [0xFFFFu16; 32];
         let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32);
-        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), r"Z:\title\game.exe");
+        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), expected);
         assert_eq!(buf[n as usize], 0);
 
         let mut small = [0u8; 4];
         assert_eq!(GetModuleFileNameA(module, small.as_mut_ptr(), 4), 4);
-        assert_eq!(&small, b"Z:\\\0");
+        assert_eq!(&small[..3], &expected.as_bytes()[..3]);
+        assert_eq!(small[3], 0);
 
         let package = tempfile::tempdir().unwrap();
         let exe = package.path().join("game.exe");

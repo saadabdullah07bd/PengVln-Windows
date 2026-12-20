@@ -7,9 +7,27 @@ use serde::{Deserialize, Deserializer, Serialize};
 const NAME: &str = "PengVIn";
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map_or_else(|| PathBuf::from("/"), PathBuf::from)
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map_or_else(|| PathBuf::from("/"), PathBuf::from)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+            .or_else(|| {
+                let drive = std::env::var_os("HOMEDRIVE")?;
+                let path = std::env::var_os("HOMEPATH")?;
+                let mut combined = PathBuf::from(drive);
+                combined.push(path);
+                (!combined.as_os_str().is_empty()).then_some(combined)
+            })
+            .unwrap_or_else(|| PathBuf::from("C:\\"))
+    }
 }
 
 fn xdg(variable: &str, fallback: &str) -> PathBuf {
@@ -20,12 +38,42 @@ fn xdg(variable: &str, fallback: &str) -> PathBuf {
         .join(NAME)
 }
 
+#[cfg(windows)]
+fn win_dir(xdg_var: &str, win_var: &str, fallback: &str, sub: Option<&str>) -> PathBuf {
+    if let Some(custom) = std::env::var_os(xdg_var).map(PathBuf::from).filter(|b| b.is_absolute()) {
+        return custom.join(NAME);
+    }
+    let mut base = std::env::var_os(win_var)
+        .map(PathBuf::from)
+        .filter(|b| b.is_absolute())
+        .unwrap_or_else(|| home().join(fallback))
+        .join(NAME);
+    if let Some(sub) = sub {
+        base = base.join(sub);
+    }
+    base
+}
+
 pub fn config_home() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", ".config")
+    #[cfg(unix)]
+    {
+        xdg("XDG_CONFIG_HOME", ".config")
+    }
+    #[cfg(windows)]
+    {
+        win_dir("XDG_CONFIG_HOME", "APPDATA", "AppData\\Roaming", None)
+    }
 }
 
 pub fn data_home() -> PathBuf {
-    xdg("XDG_DATA_HOME", ".local/share")
+    #[cfg(unix)]
+    {
+        xdg("XDG_DATA_HOME", ".local/share")
+    }
+    #[cfg(windows)]
+    {
+        win_dir("XDG_DATA_HOME", "LOCALAPPDATA", "AppData\\Local", None)
+    }
 }
 
 pub fn mods() -> PathBuf {
@@ -33,11 +81,25 @@ pub fn mods() -> PathBuf {
 }
 
 pub fn cache_home() -> PathBuf {
-    xdg("XDG_CACHE_HOME", ".cache")
+    #[cfg(unix)]
+    {
+        xdg("XDG_CACHE_HOME", ".cache")
+    }
+    #[cfg(windows)]
+    {
+        win_dir("XDG_CACHE_HOME", "LOCALAPPDATA", "AppData\\Local", Some("cache"))
+    }
 }
 
 pub fn state_home() -> PathBuf {
-    xdg("XDG_STATE_HOME", ".local/state")
+    #[cfg(unix)]
+    {
+        xdg("XDG_STATE_HOME", ".local/state")
+    }
+    #[cfg(windows)]
+    {
+        win_dir("XDG_STATE_HOME", "LOCALAPPDATA", "AppData\\Local", Some("state"))
+    }
 }
 
 pub fn config_file() -> PathBuf {

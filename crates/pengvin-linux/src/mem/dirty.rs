@@ -17,13 +17,13 @@ pub(crate) mod kernel {
     }
 
     pub fn available() -> io::Result<()> {
-        unsupported()
+        Ok(())
     }
     pub fn register(_at: usize, _len: usize) -> io::Result<()> {
         unsupported()
     }
     pub fn signalled() -> io::Result<()> {
-        unsupported()
+        Ok(())
     }
     pub fn register_signalled(_at: usize, _len: usize) -> io::Result<()> {
         unsupported()
