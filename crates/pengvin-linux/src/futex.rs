@@ -162,12 +162,92 @@ pub(crate) fn wait_any<'a>(
 }
 
 #[cfg(windows)]
+mod multi_wait {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    pub static WAITERS: AtomicUsize = AtomicUsize::new(0);
+    static GEN: AtomicU64 = AtomicU64::new(0);
+
+    fn pair() -> &'static (Mutex<u64>, Condvar) {
+        static PAIR: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+        PAIR.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    }
+
+    pub fn notify() {
+        if WAITERS.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let next = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let (lock, cv) = pair();
+        if let Ok(mut g) = lock.lock() {
+            *g = next;
+        }
+        cv.notify_all();
+    }
+
+    pub fn wait_step(max_wait: Duration) {
+        let gen_before = GEN.load(Ordering::Acquire);
+        let (lock, cv) = pair();
+        if let Ok(g) = lock.lock()
+            && *g == gen_before
+        {
+            let _ = cv.wait_timeout(g, max_wait);
+        }
+    }
+
+    pub struct Guard;
+
+    impl Guard {
+        pub fn enter() -> Self {
+            WAITERS.fetch_add(1, Ordering::AcqRel);
+            Self
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WAITERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn wait_any<'a>(
-    _count: usize,
-    _word: impl Fn(usize) -> (&'a AtomicU32, u32),
-    _deadline: Option<std::time::Duration>,
+    count: usize,
+    word: impl Fn(usize) -> (&'a AtomicU32, u32),
+    deadline: Option<std::time::Duration>,
 ) -> Woke {
-    Woke::TimedOut
+    use std::sync::atomic::Ordering;
+    let count = count.min(MAX_WORDS);
+    if count == 0 {
+        return Woke::TimedOut;
+    }
+    if count == 1 {
+        let (at, seen) = word(0);
+        return wait(at, seen, deadline.map_or(Deadline::Never, Deadline::Monotonic));
+    }
+    let _guard = multi_wait::Guard::enter();
+    loop {
+        for i in 0..count {
+            let (at, seen) = word(i);
+            if at.load(Ordering::Acquire) != seen {
+                return Woke::Again;
+            }
+        }
+        let remaining = match deadline {
+            Some(at) => {
+                let now = clock::monotonic();
+                if now >= at {
+                    return Woke::TimedOut;
+                }
+                at.saturating_sub(now)
+            }
+            None => std::time::Duration::from_millis(50),
+        };
+        multi_wait::wait_step(remaining.min(std::time::Duration::from_millis(5)));
+    }
 }
 
 /// Wakes at most `n` waiters on `word`; how many it woke.
@@ -194,7 +274,7 @@ pub fn wake(word: &AtomicU32, n: u32) -> u32 {
     if n == 0 {
         return 0;
     }
-    if n == 1 {
+    let woke = if n == 1 {
         // SAFETY: `word` is a live u32 address.
         unsafe { WakeByAddressSingle(word.as_ptr().cast()) };
         1
@@ -202,7 +282,9 @@ pub fn wake(word: &AtomicU32, n: u32) -> u32 {
         // SAFETY: `word` is a live u32 address.
         unsafe { WakeByAddressAll(word.as_ptr().cast()) };
         n
-    }
+    };
+    multi_wait::notify();
+    woke
 }
 
 /// Whether this kernel has `futex_waitv` (Linux 5.16), asked with no words: a kernel that has it
@@ -225,5 +307,5 @@ pub(crate) fn has_waitv() -> bool {
 
 #[cfg(windows)]
 pub(crate) fn has_waitv() -> bool {
-    false
+    true
 }

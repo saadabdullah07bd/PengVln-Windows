@@ -16,12 +16,12 @@
 ## Download & Run (No Build Needed)
 
 1. Go to [**Releases**](https://github.com/saadabdullah07bd/PengVln-Windows/releases).
-2. Download **`PengVIn-Windows-v0.3.0-x64.zip`** (or **`pengvin.exe`** directly).
-3. Extract (if using the `.zip`) and **double-click `pengvin.exe`** to open the launcher!
+2. Download **`PengVIn-Windows-v0.4.0-x64.zip`** (or **`PengVIn-Windows.exe`** directly).
+3. Extract (if using the `.zip`) and **double-click `PengVIn-Windows.exe`** to open the launcher (no console window, no runtime dependencies).
 
 > **Tip:** You can also run CLI commands from PowerShell/Terminal:
 > ```powershell
-> .\pengvin.exe --help
+> .\PengVIn-Windows.exe --help
 > ```
 
 ---
@@ -35,7 +35,11 @@
   - **Audio & Input**: Native WASAPI COM playback backend (`MMDeviceEnumerator` / `IAudioClient` / `IAudioRenderClient`) and native XInput controller polling + rumble (`xinput1_4.dll` / `xinput1_3.dll` / `xinput9_1_0.dll`).
   - **Fault Handling, SEH, Instruction Emulation & Memory**: Windows Vectored Exception Handling (`AddVectoredExceptionHandler`) routing `ModGuard`, `Title` SEH (`dispatch_fault` / `try_recover_guarded_win`), console instruction emulation (`clzero`, `clwb`, `monitorx`, `mwaitx`, `rdpru`, `rdpid`, `extrq`, `insertq`), and `VirtualProtect`-based write-watch dirty-page tracking (`Order::Dirty`), plus 64 KiB-aligned virtual memory reservations (`VirtualAlloc`/`VirtualQuery`), `CreateFileMappingW`-backed RAM stores, and Win32 thread affinity (`SetThreadAffinityMask` / `NtQueryInformationThread`).
 - **COFF/Win64 Assembly**: Updated `global_asm!` trampolines, SEH frames (`sysv64` / `win64`), and hooks in `pengvin-win32`, `pengvin-loader`, and `pengvin` to support Windows COFF/PE and Win64 ABI alongside upstream Unix SysV/ELF.
-- **Double-Click Launcher**: Running `pengvin.exe` with no arguments automatically opens the Slint GUI launcher.
+- **Double-Click Windows Launcher (`PengVIn-Windows.exe`)**:
+  - Uses native Win32 GUI subsystem (no black console window on launch, `CREATE_NO_WINDOW` for background steps, with `AttachConsole` support when invoked from a terminal).
+  - Embedded multi-resolution Windows `.ico` resource, `"PengVIn - Windows"` window title, and DWM light/dark title bar synchronization (`DwmSetWindowAttribute` matching Windows appearance / Light theme by default).
+  - Clean streamlined Windows launcher UI: `Settings`, `PengVIn`, `Mods` tabs, `"Default"` profile capitalization, working `explorer.exe` folder opening under **Files**, real EDID/DisplayConfig monitor names (`QueryDisplayConfig` / `EnumDisplayDevicesW`), and expanded **Quick settings** (`Output display`, `Skip intro`, `Resolution`, `Fullscreen`, `FSR`, `Frame generation`).
+  - Windows-native `wait::supported()` + `Condvar`/`WaitOnAddress` multi-word `futex::wait_any` emulation and `net::isolate_loopback_only()` compatibility for shader compilation & execution.
 - **Upstream Linux Preserved**: Linux-only subsystems (eBPF probes, Wayland isolation, Landlock/seccomp, PipeWire/ALSA, Mesa RADV source builds, and Linux `.so` mods) remain intact behind `#[cfg(unix)]` / `#[cfg(target_os = "linux")]`.
 
 ---

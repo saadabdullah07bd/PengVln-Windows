@@ -141,7 +141,8 @@ impl Preferences {
         match self.stored.theme.as_str() {
             "light" => Theme::Light,
             "dark" => Theme::Dark,
-            _ => Theme::Original,
+            "original" => Theme::Original,
+            _ => default_theme(),
         }
     }
 
@@ -186,6 +187,53 @@ impl Preferences {
     }
 }
 
+/// Matches Windows app light/dark preference when the user has not chosen a launcher theme; defaults to Light.
+#[cfg(windows)]
+pub fn default_theme() -> Theme {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut u8,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = -2_147_483_647; // 0x80000001u32 as i32 as isize
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: stack buffer of size u32 matching RRF_RT_REG_DWORD.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &mut size,
+        )
+    };
+    if rc == 0 && data == 0 {
+        Theme::Dark
+    } else {
+        Theme::Light
+    }
+}
+
+#[cfg(not(windows))]
+pub fn default_theme() -> Theme {
+    Theme::Original
+}
+
 /// What the file holds, or the defaults when there is no file yet.
 fn read(file: &Path) -> Result<Stored, Failure> {
     match std::fs::read_to_string(file) {
@@ -200,12 +248,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_pref_round_trips_and_defaults_to_original() {
+    fn theme_pref_round_trips_and_defaults_sensibly() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("gui.json");
 
         let mut preferences = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(preferences.theme(), Theme::Original, "no file");
+        assert_eq!(preferences.theme(), default_theme(), "no file");
         preferences.set_notify_updates(false).unwrap();
         preferences.set_theme(Theme::Light).unwrap();
         let reloaded = Preferences::load_from(file.clone()).unwrap();
@@ -217,10 +265,11 @@ mod tests {
 
         std::fs::write(&file, r#"{"notify_updates": false, "theme": "neon"}"#).unwrap();
         let unknown = Preferences::load_from(file).unwrap();
-        assert_eq!(unknown.theme(), Theme::Original, "unknown value");
+        assert_eq!(unknown.theme(), default_theme(), "unknown value");
         assert!(!unknown.notify_updates());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_change_that_fails_to_save_is_not_saved_by_a_later_one() {
         use std::os::unix::fs::PermissionsExt;

@@ -191,6 +191,13 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
     let mfg = fsr_gen && display.frame_generation_frames.get() >= 3;
     entries.retain(|entry| match entry.key.as_str() {
         key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
+        #[cfg(windows)]
+        "display.window_system"
+        | "display.hud"
+        | "display.hud_config"
+        | "run.keep_free"
+        | "run.compile_keep_free"
+        | "run.swap_max" => false,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.ray_regeneration" => display.can_regenerate(),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
@@ -483,7 +490,7 @@ pub fn profiles(snapshot: &Snapshot) -> Vec<ProfileItem> {
         counts.and_then(|counts| counts.get(&name.map(str::to_owned))).map_or(0, |count| *count as i32)
     };
     let default = ProfileItem {
-        name: s("default"),
+        name: s("Default"),
         colour: colour(0),
         active: snapshot.profile.is_none(),
         overrides: explicit(None),
@@ -669,7 +676,7 @@ pub fn caption(snapshot: &Snapshot) -> String {
     if snapshot.loaded.is_err() {
         return String::new();
     }
-    let profile = format!("Profile {}", snapshot.profile.as_deref().unwrap_or("default"));
+    let profile = format!("Profile {}", snapshot.profile.as_deref().unwrap_or("Default"));
     let graphics = snapshot.entry("graphics.preset").map(label);
     let output = snapshot.entry(shared::OUTPUT).and_then(|entry| entry.value.as_ref().map(|_| label(entry)));
     std::iter::once(profile).chain(graphics).chain(output).collect::<Vec<_>>().join(" · ")

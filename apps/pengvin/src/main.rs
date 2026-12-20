@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod arena;
 mod benchmark;
 mod census;
@@ -224,6 +226,17 @@ fn isolates_its_network() -> bool {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().len() > 1 {
+        unsafe extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: attaching to the parent console when run from a terminal restores stdout/stderr.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     let helper = std::env::args_os().nth(1);
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
         pengvin_win32::steam_overlay::serve();

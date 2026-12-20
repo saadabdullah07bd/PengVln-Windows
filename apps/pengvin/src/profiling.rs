@@ -335,6 +335,18 @@ fn show(path: &Path) -> Result<()> {
         .collect();
     let url = format!("{VIEWER}/#!/?url=http://127.0.0.1:{VIEWER_READS}/{name}");
     let quiet = std::process::Stdio::null;
+    #[cfg(windows)]
+    let opened = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", &url])
+            .creation_flags(0x0800_0000)
+            .stdin(quiet())
+            .stdout(quiet())
+            .stderr(quiet())
+            .status()
+    };
+    #[cfg(not(windows))]
     let opened = std::process::Command::new("xdg-open").arg(&url).stdin(quiet()).stdout(quiet()).stderr(quiet()).status();
     if opened.is_ok_and(|status| status.success()) {
         eprintln!("opened {url}, which reads the trace from here: this ends once it has");

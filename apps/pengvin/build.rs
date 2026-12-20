@@ -1,6 +1,57 @@
 use std::path::Path;
 use std::process::Command;
 
+fn find_rc_exe() -> Option<std::path::PathBuf> {
+    if let Ok(rc) = std::env::var("RC") {
+        let p = std::path::PathBuf::from(rc);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(output) = Command::new("where").arg("rc.exe").output()
+        && output.status.success()
+        && let Some(first) = String::from_utf8_lossy(&output.stdout).lines().next()
+    {
+        let p = std::path::PathBuf::from(first.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<_> = std::fs::read_dir(kits)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("x64").join("rc.exe"))
+        .filter(|p| p.is_file())
+        .collect();
+    versions.sort();
+    versions.pop()
+}
+
+fn embed_windows_icon(out: &Path) {
+    let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let rc_file = manifest_dir.join("assets").join("pengvin-windows.rc");
+    let ico_file = manifest_dir.join("assets").join("pengvin-windows.ico");
+    println!("cargo:rerun-if-changed={}", rc_file.display());
+    println!("cargo:rerun-if-changed={}", ico_file.display());
+    if !rc_file.is_file() || !ico_file.is_file() {
+        return;
+    }
+    let Some(rc_exe) = find_rc_exe() else {
+        println!("cargo:warning=rc.exe not found; skipping Windows icon resource embedding");
+        return;
+    };
+    let res_file = out.join("pengvin-windows.res");
+    let status = Command::new(rc_exe)
+        .args(["/nologo", "/fo"])
+        .arg(&res_file)
+        .arg(&rc_file)
+        .status();
+    if status.is_ok_and(|s| s.success()) && res_file.is_file() {
+        println!("cargo:rustc-link-arg-bin=PengVIn-Windows={}", res_file.display());
+    }
+}
+
 fn git(args: &[&str]) -> String {
     git_in(None, args)
 }
@@ -153,6 +204,9 @@ fn main() {
             (hash, commit, branch, count, commit_date, dirty)
         };
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        embed_windows_icon(&out);
+    }
     std::fs::write(
         out.join("shader_inputs"),
         shader_inputs(&root).to_hex().as_str(),

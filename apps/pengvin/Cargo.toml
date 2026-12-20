@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "PengVIn-Windows"
+path = "src/main.rs"
+
 [dependencies]
 base64 = "0.22"
 pengvin-core.workspace = true

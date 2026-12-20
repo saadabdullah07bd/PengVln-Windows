@@ -224,13 +224,94 @@ fn reporter(feed: &Arc<Feed>) -> Reporter {
 }
 
 fn open(path: &str) {
-    let _ = std::process::Command::new("xdg-open")
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let win_path = path.replace('/', "\\");
+        let p = std::path::Path::new(&win_path);
+        if p.is_dir() || win_path.ends_with('\\') {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&win_path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("cmd.exe")
+                .args(["/C", "start", "", &win_path])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
+
+#[cfg(windows)]
+fn sync_window_theme(ui: &AppWindow, theme: Theme) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let use_dark: i32 = i32::from(!matches!(theme, Theme::Light));
+    let _ = ui.window().with_winit_window(|window| {
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            #[link(name = "dwmapi")]
+            unsafe extern "system" {
+                fn DwmSetWindowAttribute(
+                    hwnd: isize,
+                    attribute: u32,
+                    value: *const std::ffi::c_void,
+                    size: u32,
+                ) -> i32;
+            }
+            const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+            const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+            const DWMWA_CAPTION_COLOR: u32 = 35;
+            let hwnd = win32.hwnd.get();
+            let caption_color: u32 = if matches!(theme, Theme::Light) {
+                0x00FF_FFFF
+            } else {
+                0xFFFF_FFFF
+            };
+            // SAFETY: valid Win32 HWND owned by winit window with 4-byte stack attribute values.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const use_dark).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&raw const use_dark).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    (&raw const caption_color).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn sync_window_theme(_ui: &AppWindow, _theme: Theme) {}
 
 /// The in-game screen's one-decimal frame rate, or the page's placeholder.
 fn fps_value(value: Option<f64>) -> String {
@@ -376,7 +457,7 @@ impl App {
             let state = self.state.borrow();
             let Some(snapshot) = &state.snapshot else { return };
             let profile = snapshot.profile.as_deref();
-            app.set_profile(s(profile.unwrap_or("default")));
+            app.set_profile(s(profile.unwrap_or("Default")));
             app.set_switching_profile(false);
             app.set_default_profile(profile.is_none());
             app.set_config_shown(s(short(&snapshot.file())));
@@ -432,6 +513,7 @@ impl App {
             app.set_restart_offered(snapshot.installed.is_some() && !snapshot.runs_installed);
         }
         self.fill_quick_monitors();
+        self.fill_quick_settings();
         self.fill_steps();
         self.fill_settings();
         self.fill_logs();
@@ -1147,6 +1229,7 @@ impl App {
         self.show_activity();
         self.fill_notices();
         self.fill_quick_monitors();
+        self.fill_quick_settings();
         self.fill_steps();
         self.fill_logs();
         let reporter = reporter(&self.feed);
@@ -1386,6 +1469,7 @@ impl App {
         self.fill_notices();
         self.show_output();
         self.fill_quick_monitors();
+        self.fill_quick_settings();
         self.fill_steps();
         self.fill_benchmarks();
         self.fill_dev();
@@ -1414,12 +1498,157 @@ impl App {
             state.quick_write_token += 1;
             state.quick_write_token
         };
+        self.fill_quick_settings();
         let weak = Rc::downgrade(self);
         slint::Timer::single_shot(std::time::Duration::from_secs(5), move || {
             if let Some(app) = weak.upgrade() && app.state.borrow().quick_write_token == token {
                 app.flush_quick(true);
             }
         });
+    }
+
+    fn pending_or_saved<'a>(
+        state: &'a State,
+        key: &str,
+        fallback: Option<toml::Value>,
+    ) -> Option<toml::Value> {
+        if let Some((_, val)) = state.pending_quick.iter().find(|(k, _)| *k == key) {
+            return val.clone();
+        }
+        state
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.entry(key))
+            .and_then(|e| e.value.clone())
+            .or(fallback)
+    }
+
+    fn resolution_choices(state: &State) -> Vec<(Option<toml::Value>, String)> {
+        let mut out = vec![(None, "Match monitor".to_owned())];
+        if let Some(entry) = state.snapshot.as_ref().and_then(|s| s.entry("display.output"))
+            && let pengvin_core::config::Shape::Choice { options, .. } = &entry.shape
+        {
+            for opt in options {
+                out.push((Some(opt.value.clone()), opt.label.clone().into_owned()));
+            }
+        } else {
+            for (raw, label) in [
+                ("1280x720", "1280 × 720"),
+                ("1664x936", "1664 × 936"),
+                ("1920x1080", "1920 × 1080"),
+                ("2560x1440", "2560 × 1440"),
+                ("3840x2160", "3840 × 2160"),
+            ] {
+                out.push((Some(toml::Value::String(raw.to_owned())), label.to_owned()));
+            }
+        }
+        out
+    }
+
+    fn choice_list(state: &State, key: &str, fallback: &[(&str, &str)]) -> Vec<(toml::Value, String)> {
+        if let Some(entry) = state.snapshot.as_ref().and_then(|s| s.entry(key))
+            && let pengvin_core::config::Shape::Choice { options, .. } = &entry.shape
+            && !options.is_empty()
+        {
+            return options
+                .iter()
+                .map(|o| (o.value.clone(), o.label.clone().into_owned()))
+                .collect();
+        }
+        fallback
+            .iter()
+            .map(|&(v, l)| (toml::Value::String(v.to_owned()), l.to_owned()))
+            .collect()
+    }
+
+    fn fill_quick_settings(&self) {
+        let state = self.state.borrow();
+        let loaded = state.snapshot.as_ref().and_then(|s| s.loaded.as_ref().ok());
+
+        let skip_bink = Self::pending_or_saved(
+            &state,
+            "title.skip_bink",
+            Some(toml::Value::String("intro".to_owned())),
+        );
+        let skip_on = skip_bink
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .map_or(true, |s| !s.eq_ignore_ascii_case("off"));
+
+        let fullscreen = Self::pending_or_saved(
+            &state,
+            "display.fullscreen",
+            loaded.map(|l| toml::Value::Boolean(l.resolved.settings.display.fullscreen)),
+        )
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+        let res_choices = Self::resolution_choices(&state);
+        let cur_res = Self::pending_or_saved(&state, "display.output", None);
+        let res_label = match cur_res.as_ref().and_then(|v| v.as_str()) {
+            None => "Match monitor".to_owned(),
+            Some(raw) => res_choices
+                .iter()
+                .find(|(v, _)| v.as_ref().and_then(|val| val.as_str()) == Some(raw))
+                .map_or_else(|| raw.replace('x', " × "), |(_, l)| l.clone()),
+        };
+
+        let fsr_choices = Self::choice_list(
+            &state,
+            "display.upscaler",
+            &[
+                ("title", "Title (TAAU)"),
+                ("fsr4", "FSR 4"),
+                ("fsr3", "FSR 3"),
+                ("dlss", "DLSS"),
+                ("xess", "XeSS"),
+                ("off", "Off"),
+            ],
+        );
+        let cur_fsr = Self::pending_or_saved(
+            &state,
+            "display.upscaler",
+            Some(toml::Value::String("title".to_owned())),
+        );
+        let fsr_label = cur_fsr
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .and_then(|raw| {
+                fsr_choices
+                    .iter()
+                    .find(|(v, _)| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(raw)))
+                    .map(|(_, l)| l.clone())
+            })
+            .unwrap_or_else(|| "Title".to_owned());
+
+        let fg_choices = Self::choice_list(
+            &state,
+            "display.frame_generation",
+            &[("off", "Off"), ("fsr", "FSR"), ("lite", "DLSS Lite"), ("full", "DLSS Full")],
+        );
+        let cur_fg = Self::pending_or_saved(
+            &state,
+            "display.frame_generation",
+            Some(toml::Value::String("off".to_owned())),
+        );
+        let fg_label = cur_fg
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .and_then(|raw| {
+                fg_choices
+                    .iter()
+                    .find(|(v, _)| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(raw)))
+                    .map(|(_, l)| l.clone())
+            })
+            .unwrap_or_else(|| "Off".to_owned());
+
+        drop(state);
+        let app = self.app();
+        app.set_quick_skip_intro(skip_on);
+        app.set_quick_fullscreen(fullscreen);
+        app.set_quick_resolution_label(s(res_label));
+        app.set_quick_fsr_label(s(fsr_label));
+        app.set_quick_frame_gen_label(s(fg_label));
     }
 
     fn flush_quick(&self, refresh_after: bool) {
@@ -1818,6 +2047,7 @@ impl App {
             (state.preferences.theme(), state.preferences.notify_updates(), state.preferences.update_channel())
         };
         self.ui.global::<Ink>().set_theme(theme);
+        sync_window_theme(&self.ui, theme);
         let mut state = self.state.borrow_mut();
         let switched = state.notices.channel != channel;
         let changed = switched || state.notices.enabled != enabled;
@@ -1953,6 +2183,98 @@ impl App {
             if let Some(value) = value {
                 me.queue_quick_write("title.console", Some(value));
             }
+        });
+        let me = self.clone();
+        app.on_toggle_quick_skip_intro(move |enabled| {
+            let val = toml::Value::String(if enabled { "intro" } else { "off" }.to_owned());
+            me.queue_quick_write("title.skip_bink", Some(val));
+        });
+        let me = self.clone();
+        app.on_toggle_quick_fullscreen(move |enabled| {
+            me.queue_quick_write("display.fullscreen", Some(toml::Value::Boolean(enabled)));
+        });
+        let me = self.clone();
+        app.on_step_quick_resolution(move |delta| {
+            let next = {
+                let state = me.state.borrow();
+                let choices = Self::resolution_choices(&state);
+                let cur = Self::pending_or_saved(&state, "display.output", None);
+                let idx = choices
+                    .iter()
+                    .position(|(v, _)| *v == cur)
+                    .unwrap_or(0);
+                let len = choices.len().max(1);
+                let next_idx = if delta < 0 {
+                    (idx + len - 1) % len
+                } else {
+                    (idx + 1) % len
+                };
+                choices[next_idx].0.clone()
+            };
+            me.queue_quick_write("display.output", next);
+        });
+        let me = self.clone();
+        app.on_step_quick_fsr(move |delta| {
+            let next = {
+                let state = me.state.borrow();
+                let choices = Self::choice_list(
+                    &state,
+                    "display.upscaler",
+                    &[
+                        ("title", "Title (TAAU)"),
+                        ("fsr4", "FSR 4"),
+                        ("fsr3", "FSR 3"),
+                        ("dlss", "DLSS"),
+                        ("xess", "XeSS"),
+                        ("off", "Off"),
+                    ],
+                );
+                let cur = Self::pending_or_saved(
+                    &state,
+                    "display.upscaler",
+                    Some(toml::Value::String("title".to_owned())),
+                );
+                let idx = choices
+                    .iter()
+                    .position(|(v, _)| Some(v) == cur.as_ref())
+                    .unwrap_or(0);
+                let len = choices.len().max(1);
+                let next_idx = if delta < 0 {
+                    (idx + len - 1) % len
+                } else {
+                    (idx + 1) % len
+                };
+                choices[next_idx].0.clone()
+            };
+            me.queue_quick_write("display.upscaler", Some(next));
+        });
+        let me = self.clone();
+        app.on_step_quick_frame_gen(move |delta| {
+            let next = {
+                let state = me.state.borrow();
+                let choices = Self::choice_list(
+                    &state,
+                    "display.frame_generation",
+                    &[("off", "Off"), ("fsr", "FSR"), ("lite", "DLSS Lite"), ("full", "DLSS Full")],
+                );
+                let cur = Self::pending_or_saved(
+                    &state,
+                    "display.frame_generation",
+                    Some(toml::Value::String("off".to_owned())),
+                );
+                let idx = choices
+                    .iter()
+                    .position(|(v, _)| Some(v) == cur.as_ref())
+                    .unwrap_or(0);
+                let len = choices.len().max(1);
+                let next_idx = if delta < 0 {
+                    (idx + len - 1) % len
+                } else {
+                    (idx + 1) % len
+                };
+                choices[next_idx].0.clone()
+            };
+            me.queue_quick_write("display.frame_generation", Some(next));
         });
         let me = self.clone();
         app.on_open_checks(move || {
@@ -2540,6 +2862,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
 /// The launcher's state around its window, wired to it and with the parts that never change filled in.
 fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, profile: Option<String>, group: Option<String>) -> Rc<App> {
     ui.global::<Ink>().set_theme(preferences.theme());
+    sync_window_theme(&ui, preferences.theme());
     let notices = Notices {
         enabled: preferences.notify_updates(),
         channel: preferences.update_channel(),
@@ -2654,31 +2977,27 @@ fn opened(args: Args) -> Result<(), String> {
     }
     app.refresh();
     app.check_updates(false);
-    let show_fluxer = !app.state.borrow().preferences.fluxer_dismissed();
-    if show_fluxer {
-        app.ui.invoke_skip_intro();
-        app.app().set_fluxer_open(true);
-        app.ui.show().map_err(failed)?;
-    } else {
-        // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
-        let window = app.ui.as_weak();
-        let mut waiting = true;
-        let notified = app.ui.window().set_rendering_notifier(move |state, _| {
-            if waiting && matches!(state, slint::RenderingState::AfterRendering) {
-                waiting = false;
-                let window = window.clone();
-                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                    if let Some(ui) = window.upgrade() {
-                        ui.invoke_play_intro();
-                    }
-                });
-            }
-        });
-        app.ui.show().map_err(failed)?;
-        // A renderer without frame notifications plays it straight away.
-        if notified.is_err() {
-            app.ui.invoke_play_intro();
+    // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
+    let window = app.ui.as_weak();
+    let initial_theme = app.state.borrow().preferences.theme();
+    let mut waiting = true;
+    let notified = app.ui.window().set_rendering_notifier(move |state, _| {
+        if waiting && matches!(state, slint::RenderingState::AfterRendering) {
+            waiting = false;
+            let window = window.clone();
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                if let Some(ui) = window.upgrade() {
+                    sync_window_theme(&ui, initial_theme);
+                    ui.invoke_play_intro();
+                }
+            });
         }
+    });
+    app.ui.show().map_err(failed)?;
+    sync_window_theme(&app.ui, initial_theme);
+    // A renderer without frame notifications plays it straight away.
+    if notified.is_err() {
+        app.ui.invoke_play_intro();
     }
     let controllers = Rc::new(RefCell::new(None));
     let running = controllers.clone();
@@ -2754,8 +3073,8 @@ mod tests {
                 Page::Bindings,
                 Page::Bindings,
                 Page::Bindings,
-                Page::Experiments,
-                Page::Experiments
+                Page::Settings,
+                Page::Settings
             ]
         );
         assert!(dirty);

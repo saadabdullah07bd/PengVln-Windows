@@ -103,7 +103,7 @@ fn dpad_navigation_never_focuses_the_main_tabs() {
         "keyboard access"
     );
 
-    for page in [Page::Home, Page::Settings, Page::Benchmark, Page::Mods] {
+    for page in [Page::Home, Page::Settings, Page::Mods] {
         ui.global::<App>().set_page(page);
         surface.frame();
         press(&surface, &ui, &[DOWN]);
@@ -138,15 +138,11 @@ fn shoulders_step_through_the_tabs_and_stop_at_both_ends() {
     let (surface, ui) = launcher(Page::Home);
     let steps = [
         (Action::PreviousTab, Page::Settings),
-        (Action::PreviousTab, Page::Experiments),
-        (Action::PreviousTab, Page::Experiments),
-        (Action::NextTab, Page::Settings),
+        (Action::PreviousTab, Page::Settings),
         (Action::NextTab, Page::Home),
         (Action::NextTab, Page::Mods),
-        (Action::NextTab, Page::Benchmark),
-        (Action::NextTab, Page::Benchmark),
-        (Action::Cancel, Page::Benchmark),
-        (Action::PreviousTab, Page::Mods),
+        (Action::NextTab, Page::Mods),
+        (Action::Cancel, Page::Mods),
         (Action::PreviousTab, Page::Home),
     ];
     for (step, (action, page)) in steps.into_iter().enumerate() {

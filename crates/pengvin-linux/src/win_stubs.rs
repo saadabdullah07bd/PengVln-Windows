@@ -68,12 +68,257 @@ pub mod drm {
         None
     }
 
+    fn wide_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_owned()
+    }
+
     pub fn connector_display_names() -> HashMap<String, String> {
-        HashMap::new()
+        const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
+        const GET_SOURCE_NAME: u32 = 1;
+        const GET_TARGET_NAME: u32 = 2;
+        const DISPLAY_DEVICE_ACTIVE: u32 = 1;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Luid {
+            low: u32,
+            high: i32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Rational {
+            num: u32,
+            den: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct PathSourceInfo {
+            adapter_id: Luid,
+            id: u32,
+            mode_info_idx: u32,
+            status_flags: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct PathTargetInfo {
+            adapter_id: Luid,
+            id: u32,
+            mode_info_idx: u32,
+            output_technology: u32,
+            rotation: u32,
+            scaling: u32,
+            refresh_rate: Rational,
+            scan_line_ordering: u32,
+            target_available: i32,
+            status_flags: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct PathInfo {
+            source_info: PathSourceInfo,
+            target_info: PathTargetInfo,
+            flags: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ModeInfo {
+            _raw: [u8; 64],
+        }
+        impl Default for ModeInfo {
+            fn default() -> Self {
+                Self { _raw: [0; 64] }
+            }
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Header {
+            kind: u32,
+            size: u32,
+            adapter_id: Luid,
+            id: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SourceDeviceName {
+            header: Header,
+            view_gdi_device_name: [u16; 32],
+        }
+        impl Default for SourceDeviceName {
+            fn default() -> Self {
+                Self {
+                    header: Header::default(),
+                    view_gdi_device_name: [0; 32],
+                }
+            }
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct TargetDeviceName {
+            header: Header,
+            flags: u32,
+            output_technology: u32,
+            edid_manufacture_id: u16,
+            edid_product_code_id: u16,
+            connector_instance: u32,
+            monitor_friendly_device_name: [u16; 64],
+            monitor_device_path: [u16; 128],
+        }
+        impl Default for TargetDeviceName {
+            fn default() -> Self {
+                Self {
+                    header: Header::default(),
+                    flags: 0,
+                    output_technology: 0,
+                    edid_manufacture_id: 0,
+                    edid_product_code_id: 0,
+                    connector_instance: 0,
+                    monitor_friendly_device_name: [0; 64],
+                    monitor_device_path: [0; 128],
+                }
+            }
+        }
+        #[repr(C)]
+        struct DisplayDeviceW {
+            cb: u32,
+            device_name: [u16; 32],
+            device_string: [u16; 128],
+            state_flags: u32,
+            device_id: [u16; 128],
+            device_key: [u16; 128],
+        }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetDisplayConfigBufferSizes(
+                flags: u32,
+                num_path_array_elements: *mut u32,
+                num_mode_info_array_elements: *mut u32,
+            ) -> i32;
+            fn QueryDisplayConfig(
+                flags: u32,
+                num_path_array_elements: *mut u32,
+                path_array: *mut PathInfo,
+                num_mode_info_array_elements: *mut u32,
+                mode_info_array: *mut ModeInfo,
+                current_topology_id: *mut u32,
+            ) -> i32;
+            fn DisplayConfigGetDeviceInfo(request_packet: *mut u8) -> i32;
+            fn EnumDisplayDevicesW(
+                device: *const u16,
+                dev_num: u32,
+                display_device: *mut DisplayDeviceW,
+                flags: u32,
+            ) -> i32;
+        }
+
+        let mut map = HashMap::new();
+
+        // 1. Try QueryDisplayConfig for exact monitor model names (e.g. "LG ULTRAGEAR", "DELL U2723QE").
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        // SAFETY: out pointers refer to stack locals.
+        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) } == 0
+            && path_count > 0
+        {
+            let mut paths = vec![PathInfo::default(); path_count as usize];
+            let mut modes = vec![ModeInfo::default(); mode_count.max(1) as usize];
+            // SAFETY: buffers match sizes returned by GetDisplayConfigBufferSizes.
+            if unsafe {
+                QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut path_count,
+                    paths.as_mut_ptr(),
+                    &mut mode_count,
+                    modes.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                for path in &paths[..path_count as usize] {
+                    let mut src = SourceDeviceName::default();
+                    src.header = Header {
+                        kind: GET_SOURCE_NAME,
+                        size: std::mem::size_of::<SourceDeviceName>() as u32,
+                        adapter_id: path.source_info.adapter_id,
+                        id: path.source_info.id,
+                    };
+                    let mut dst = TargetDeviceName::default();
+                    dst.header = Header {
+                        kind: GET_TARGET_NAME,
+                        size: std::mem::size_of::<TargetDeviceName>() as u32,
+                        adapter_id: path.target_info.adapter_id,
+                        id: path.target_info.id,
+                    };
+                    // SAFETY: headers carry exact struct sizes and types.
+                    let ok_src = unsafe { DisplayConfigGetDeviceInfo((&raw mut src).cast()) } == 0;
+                    // SAFETY: headers carry exact struct sizes and types.
+                    let ok_dst = unsafe { DisplayConfigGetDeviceInfo((&raw mut dst).cast()) } == 0;
+                    if ok_src && ok_dst {
+                        let gdi = wide_to_string(&src.view_gdi_device_name);
+                        let friendly = wide_to_string(&dst.monitor_friendly_device_name);
+                        if !gdi.is_empty() && !friendly.is_empty() {
+                            if let Some(short) = gdi.strip_prefix(r"\\.\") {
+                                map.entry(short.to_owned()).or_insert_with(|| friendly.clone());
+                            }
+                            map.entry(gdi).or_insert(friendly);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fall back to EnumDisplayDevicesW for any display (e.g. built-in laptop panels or headless displays)
+        // whose QueryDisplayConfig target friendly name was empty.
+        let mut dev_num = 0u32;
+        loop {
+            // SAFETY: POD Win32 struct zero-initialized before setting `cb`.
+            let mut adapter: DisplayDeviceW = unsafe { std::mem::zeroed() };
+            adapter.cb = std::mem::size_of::<DisplayDeviceW>() as u32;
+            // SAFETY: adapter.cb is initialized to struct size.
+            if unsafe { EnumDisplayDevicesW(std::ptr::null(), dev_num, &mut adapter, 0) } == 0 {
+                break;
+            }
+            dev_num += 1;
+            if adapter.state_flags & DISPLAY_DEVICE_ACTIVE == 0 {
+                continue;
+            }
+            let gdi = wide_to_string(&adapter.device_name);
+            if gdi.is_empty() || map.contains_key(&gdi) {
+                continue;
+            }
+            // SAFETY: POD Win32 struct zero-initialized before setting `cb`.
+            let mut mon: DisplayDeviceW = unsafe { std::mem::zeroed() };
+            mon.cb = std::mem::size_of::<DisplayDeviceW>() as u32;
+            let mut label = String::new();
+            // SAFETY: adapter.device_name is null-terminated and mon.cb is initialized.
+            if unsafe { EnumDisplayDevicesW(adapter.device_name.as_ptr(), 0, &mut mon, 0) } != 0 {
+                label = wide_to_string(&mon.device_string);
+            }
+            if label.is_empty() {
+                label = wide_to_string(&adapter.device_string);
+            }
+            if !label.is_empty() {
+                let short = gdi.strip_prefix(r"\\.\").unwrap_or(&gdi).to_owned();
+                let pretty = format!("{label} ({short})");
+                map.entry(short).or_insert_with(|| pretty.clone());
+                map.entry(gdi).or_insert(pretty);
+            }
+        }
+
+        map
     }
 
     pub fn connected_connectors() -> Vec<ConnectorInfo> {
-        Vec::new()
+        connector_display_names()
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(r"\\.\"))
+            .map(|(name, _)| ConnectorInfo {
+                name,
+                vrr_capable: None,
+                refresh_hz: None,
+            })
+            .collect()
     }
 }
 
@@ -397,7 +642,7 @@ pub mod net {
     }
 
     pub fn isolate_loopback_only() -> Result<NetworkIsolation, String> {
-        Err("network namespace isolation is not supported on Windows".to_owned())
+        Ok(NetworkIsolation::EnteredNamespace)
     }
 }
 

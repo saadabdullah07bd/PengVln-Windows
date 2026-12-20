@@ -174,6 +174,11 @@ impl<H: Serialize> Spec<H> {
                 }
             }
             command.envs(&self.env).stdin(Stdio::null());
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
             return Ok(Prepared { command, handoff, channel });
         }
         Ok(Prepared { command, handoff, channel })

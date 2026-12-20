@@ -139,3 +139,55 @@ fn hold_title_address_space_succeeds_and_is_idempotent() {
     unsafe { *(high as *mut u64) = 0xCAFE_F00D_1234_5678 };
     mem::release(high).unwrap();
 }
+
+#[test]
+fn net_wait_and_display_names_work_on_windows() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+    use pengvin_linux::wait::{self, Ended, Kind, Taken, Waitable};
+
+    pengvin_linux::net::isolate_loopback_only().unwrap();
+    wait::supported().unwrap();
+
+    struct Word(AtomicU32);
+    impl Waitable for Word {
+        fn word(&self) -> &AtomicU32 {
+            &self.0
+        }
+        fn kind(&self) -> Kind {
+            Kind::ManualEvent
+        }
+        fn ready_at(&self, seen: u32) -> bool {
+            seen != 0
+        }
+        fn take(&self) -> Taken {
+            if self.0.load(Ordering::Acquire) != 0 {
+                Taken::Yes
+            } else {
+                Taken::No
+            }
+        }
+    }
+
+    let a = Arc::new(Word(AtomicU32::new(0)));
+    let b = Arc::new(Word(AtomicU32::new(0)));
+    let b_tx = Arc::clone(&b);
+    let sleeper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        b_tx.0.store(1, Ordering::Release);
+        pengvin_linux::futex::wake(&b_tx.0, 1);
+    });
+    let ended = wait::wait(&[&*a, &*b], false, None, Some(Duration::from_secs(2)));
+    sleeper.join().unwrap();
+    assert_eq!(
+        ended,
+        Ended::Object {
+            index: 1,
+            abandoned: false
+        }
+    );
+
+    let names = pengvin_linux::drm::connector_display_names();
+    eprintln!("Windows display map: {names:?}");
+}

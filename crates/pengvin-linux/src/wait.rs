@@ -363,7 +363,7 @@ pub const MAX_OBJECTS: usize = futex::MAX_WORDS;
 
 /// Whether this kernel can run [`wait`] on several words: it needs `futex_waitv`, Linux 5.16.
 pub fn supported() -> Result<(), String> {
-    if futex::has_waitv() {
+    if cfg!(windows) || futex::has_waitv() {
         return Ok(());
     }
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")

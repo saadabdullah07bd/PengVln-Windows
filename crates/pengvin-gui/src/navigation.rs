@@ -447,11 +447,9 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
             let app = ui.global::<App>();
             let tab = app.get_main_tab() + if action == Action::NextTab { 1 } else { -1 };
             let pages = [
-                Page::Experiments,
                 Page::Settings,
                 Page::Home,
                 Page::Mods,
-                Page::Benchmark,
             ];
             if let Some(page) = usize::try_from(tab).ok().and_then(|tab| pages.get(tab)) {
                 app.invoke_navigate(*page);

@@ -40,8 +40,6 @@ fn one_click_on_each_tab_opens_its_page_after_the_opening() {
     let tabs = [
         (tab_center_x(&ui, "Mods"), Page::Mods),
         (tab_center_x(&ui, "Settings"), Page::Settings),
-        (tab_center_x(&ui, "Experiments"), Page::Experiments),
-        (tab_center_x(&ui, "Benchmarks"), Page::Benchmark),
         (tab_center_x(&ui, "PengVIn"), Page::Home),
     ];
     for (x, _) in tabs {
@@ -65,14 +63,14 @@ fn header_centers_pengvin_with_symmetric_wings_and_no_overlap() {
     let rects = common::tab_rects(&ui);
     assert_eq!(
         rects.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(),
-        vec!["Experiments", "Settings", "PengVIn", "Mods", "Benchmarks"]
+        vec!["Settings", "PengVIn", "Mods"]
     );
-    let (_, home_x, home_w) = rects[2];
+    let (_, home_x, home_w) = rects[1];
     let home_cx = home_x + home_w / 2.0;
     assert!((home_cx - 680.0).abs() <= 1.0, "PengVIn center {home_cx} must sit on 680");
 
-    let settings_right = rects[1].1 + rects[1].2;
-    let mods_left = rects[3].1;
+    let settings_right = rects[0].1 + rects[0].2;
+    let mods_left = rects[2].1;
     let left_gap = home_x - settings_right;
     let right_gap = mods_left - (home_x + home_w);
     assert!((left_gap - right_gap).abs() <= 1.0, "flanking gaps differ: {left_gap} vs {right_gap}");
@@ -175,24 +173,6 @@ fn a_click_on_a_link_in_a_readme_opens_it() {
     }
 
     assert_eq!(*opened.borrow(), ["https://example.com", "https://example.com"]);
-}
-
-#[test]
-fn clicking_fluxer_on_home_invokes_open_fluxer() {
-    let surface = Offscreen::new(1280, 800).expect("offscreen window");
-    let ui = AppWindow::new().expect("window");
-    ui.global::<Ink>().set_motion(false);
-    ui.invoke_skip_intro();
-    let opened = Rc::new(RefCell::new(0));
-    let seen = opened.clone();
-    ui.global::<App>().on_open_fluxer(move || *seen.borrow_mut() += 1);
-    ui.show().expect("show");
-    surface.frame();
-
-    let (fx, fy) = common::button_center(&ui, "Fluxer");
-    click(&ui, fx, fy);
-
-    assert_eq!(*opened.borrow(), 1);
 }
 
 #[test]
